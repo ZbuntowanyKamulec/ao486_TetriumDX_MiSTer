@@ -11,6 +11,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) t
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) tetrium/rtl/tetrium_wb.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) tetrium/rtl/tetrium_biu.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) tetrium/rtl/tetrium_mmu.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) tetrium/rtl/tetrium_fpu.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) tetrium/rtl/tetrium_core.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) tetrium/rtl/tetrium_top.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) tetrium_ao486.sv]

@@ -6,7 +6,8 @@ PS/2 keyboard. Sound, GUS, UARTs and MPU-401 are stubs. Needs Verilator 5 (teste
 and SDL2. Run from the repository root.
 
 ```sh
-sim/tetrium/build.sh [threads]          # -> build/sim/Vsoc_sim (default 1 thread)
+sim/tetrium/build.sh [threads]          # -> build/sim/Vsoc_sim (default 1 thread), TetriumDX
+FPU=0 sim/tetrium/build.sh [threads]    # TetriumSX (no FPU)
 WIN=1 sim/tetrium/build.sh [threads]    # -> build/winsim/Vsoc_sim.exe (MinGW cross build)
 build/sim/Vsoc_sim [-hd dos.vhd] [-rom dir] [-mhz N] [-nowin] [-cycles N] [-shot out.ppm]
 ```
@@ -16,21 +17,21 @@ build/sim/Vsoc_sim [-hd dos.vhd] [-rom dir] [-mhz N] [-nowin] [-cycles N] [-shot
 | `-hd image` | IDE 0-0 from a .vhd image |
 | `-rom dir` | `boot0.rom` / `boot1.rom` (default `releases`) |
 | `-mhz N` | clk_sys for the SoC's clock_rate (default 33.33) |
-| `-cdiv N`, `-cdivsw C` | CPU clock clk_sys / 2^N; step the divider every C cycles |
+| `-cdiv N`, `-cdivsw C` | CPU clock clk_cpu / 2^N; step the divider every C cycles |
 | `-shot f.ppm`, `-shotevery S` | screenshot at exit; `live.ppm` every S sim seconds |
 | `-enter T`, `-type T "text"` | press Enter / type text at sim time T s (`\n` = Enter) |
 | `-save T file`, `-load file` | save / restore the whole state (same build only) |
 | `-ide`, `-trace` | trace IDE port I/O / retired instructions |
 
-MS-DOS 6.22 with HIMEM, EMM386 and a mouse driver reaches the prompt at about 8 s sim time
-(Linux, one thread: about 150 kHz). BIOS debug output (port 8888h) and POST codes (port 80h)
-go to the terminal. A memory checker compares every CPU read beat with a reference copy of RAM
-(below A0000h and 1-16 MB) and prints a summary at exit. On a CPU shutdown the testbench prints
-the last exceptions and retired instructions, the registers, and writes `shutdown.mem`.
+BIOS debug output (port 8888h) and POST codes (port 80h) go to the terminal. A memory checker
+compares every CPU read beat with a reference copy of RAM (below A0000h and 1-16 MB) and prints a
+summary at exit. On a CPU shutdown the testbench prints the last exceptions and retired
+instructions, the registers, and writes `shutdown.mem`.
 
 The Windows build needs the SDL2 MinGW devel package (SDL2-devel-2.30.9-mingw.tar.gz) unpacked
-in `build/winsim/dl`, and reads `ucode_rom.hex` from its working directory: run it from a
-folder with the exe, `ucode_rom.hex`, `boot0.rom` and `boot1.rom` (`-rom .`).
+in `build/winsim/dl`, and reads the ROM images from its working directory: run it from a
+folder with the exe, `ucode_rom.hex`, `fpu_rom.hex`, `fpu_disp.hex`, `fpu_kon.hex` (from
+`rtl/tetrium/rtl/gen`), `boot0.rom` and `boot1.rom` (`-rom .`).
 
 Simulation-only details:
 

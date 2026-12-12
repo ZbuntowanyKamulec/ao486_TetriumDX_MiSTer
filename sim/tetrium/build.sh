@@ -20,10 +20,12 @@ O=build/sim
 O=${SIMO:-$O}
 mkdir -p $O
 UCODE=$(realpath $T/gen/ucode_rom.hex)
-[ -n "$WIN" ] && UCODE=ucode_rom.hex   # read at run time from the working directory
+FROM=$(realpath $T/gen/fpu_rom.hex); FDISP=$(realpath $T/gen/fpu_disp.hex); FKON=$(realpath $T/gen/fpu_kon.hex)
+[ -n "$WIN" ] && { UCODE=ucode_rom.hex; FROM=fpu_rom.hex; FDISP=fpu_disp.hex; FKON=fpu_kon.hex; }   # read at run time from the working directory
+FPU=${FPU:-1}   # TetriumDX (0: TetriumSX)
 CORE="$T/gen/tetrium_pkg.sv $T/tetrium_prims.sv $T/tetrium_fetch.sv $T/tetrium_decode.sv
       $T/tetrium_agu.sv $T/tetrium_mem.sv $T/tetrium_exec.sv $T/tetrium_wb.sv
-      $T/tetrium_biu.sv $T/tetrium_core.sv $T/tetrium_mmu.sv $T/tetrium_top.sv"
+      $T/tetrium_biu.sv $T/tetrium_fpu.sv $T/tetrium_core.sv $T/tetrium_mmu.sv $T/tetrium_top.sv"
 # sim copies of SoC sources (see simfix.py)
 python3 $S/simfix.py $A/system.v $O/system_sim.v > /dev/null
 python3 $S/simfix.py $A/soc/vga.v $O/vga_sim.v ce_video > /dev/null
@@ -49,7 +51,8 @@ fi
 verilator --cc --exe $BUILD -O3 -fno-reorder --threads $TH --savable \
   -Wno-fatal -Wno-lint -Wno-style -Wno-WIDTH -Wno-UNUSED -Wno-CASEINCOMPLETE -Wno-MULTIDRIVEN \
   -Wno-PINMISSING -Wno-TIMESCALEMOD -Wno-INITIALDLY -Wno-COMBDLY -Wno-UNOPTFLAT -Wno-IMPLICIT \
-  -I$T/gen -I$T -I$A/soc -I$A/common -DSIM -DBUS_DW=64 "-DUCODE_FILE=\"$UCODE\"" \
+  -I$T/gen -I$T -I$A/soc -I$A/common -DSIM -DBUS_DW=64 "-DUCODE_FILE=\"$UCODE\"" -DHAS_FPU=$FPU \
+  "-DFPU_ROM_FILE=\"$FROM\"" "-DFPU_DISP_FILE=\"$FDISP\"" "-DFPU_KON_FILE=\"$FKON\"" \
   --top-module soc_sim --x-assign fast --x-initial fast \
   -CFLAGS "-O2 $SDLC" -LDFLAGS "$SDLL" \
   --Mdir $O $CORE rtl/tetrium_ao486.sv rtl/cache/ram_direct.v $SOC $SIMF \

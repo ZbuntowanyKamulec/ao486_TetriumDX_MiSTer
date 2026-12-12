@@ -117,7 +117,7 @@ module soc_sim (
 
   wire [15:0] SDRAM_DQ;
   system system (
-      .reset, .clk_sys(clk), .clock_rate, .cpu_clk_div,
+      .reset, .clk_sys(clk), .clk_cpu(clk_vga), .clock_rate, .cpu_clk_div,
       .l1_disable(1'b0), .l2_disable(1'b0),
       .fdd_request, .ide0_request, .ide1_request, .floppy_wp(2'b00),
       .joystick_dis(2'b11), .joystick_dig_1(14'd0), .joystick_dig_2(14'd0),

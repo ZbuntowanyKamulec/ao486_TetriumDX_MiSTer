@@ -4,6 +4,7 @@ module system
 	input         reset,
 
 	input         clk_sys,
+	input         clk_cpu,       // 2 x clk_sys, edges aligned (Tetrium core)
 	input  [27:0] clock_rate,
 	input   [1:0] cpu_clk_div,
 
@@ -202,7 +203,6 @@ wire [15:0] irq;
 // 14 - IDE 0
 // 15 - IDE 1
 assign irq[11] = 0;
-assign irq[13] = 0;
 
 
 wire        sb_irq;
@@ -291,11 +291,14 @@ wire  [2:0] vga_memmode;
 wire  [5:0] video_wr_seg;
 wire  [5:0] video_rd_seg;
 
-assign      DDRAM_CLK = clk_sys;
+assign      DDRAM_CLK = clk_cpu;   // memory path on the CPU clock (ram_direct, Tetrium bridge)
+
+wire        sys_ph;
 
 ram_direct cache
 (
-	.CLK               (clk_sys),
+	.CLK               (clk_cpu),
+	.SYS_CE            (sys_ph),
 	.RESET             (reset),
 
 	.DISABLE           (l2_disable),
@@ -338,6 +341,8 @@ ram_direct cache
 tetrium_ao486 ao486
 (
 	.clk               (clk_sys),
+	.clk_cpu           (clk_cpu),
+	.sys_ph            (sys_ph),
 	.rst_n             (~reset),
 	.clk_div           (cpu_clk_div),
 
@@ -357,6 +362,7 @@ tetrium_ao486 ao486
 	.interrupt_do      (interrupt_do),
 	.interrupt_vector  (interrupt_vector),
 	.interrupt_done    (interrupt_done),
+	.irq13             (irq[13]),
 
 	.io_read_do        (cpu_io_read_do),
 	.io_read_address   (cpu_io_read_address),
@@ -446,6 +452,7 @@ iobus iobus
 (
 	.clk               (clk_sys),
 	.reset             (reset),
+	.clock_rate        (clock_rate),
 
 	.cpu_read_do       (cpu_io_read_do),
 	.cpu_read_address  (cpu_io_read_address),

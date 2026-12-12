@@ -10,6 +10,10 @@
 // first: a fill whose address is not the line's first word wraps around the line, as two DDR3
 // reads (the requested word to the line's end, then the line's start), the second one
 // requested right after the first.
+// Clocks: CLK is the CPU clock (DDR3 port and CPU side); the VGA byte bus goes to the system
+// clock domain (CLK / 2, rising edges aligned): SYS_CE is high in the CLK cycles that end with
+// a system clock edge, and the VGA states step only at those edges, so VGA_RD / VGA_WE /
+// VGA_ADDR / VGA_DOUT hold for whole system clock cycles and VGA_DIN is sampled at its edges.
 `ifndef RD_LW
 `define RD_LW 16
 `endif
@@ -18,6 +22,7 @@ module ram_direct #(parameter ADDRBITS = 24,
                                // Tetrium's LINE_B / 8)
 (
 	input         CLK,
+	input         SYS_CE,
 	input         RESET,
 
 	input         DISABLE,
@@ -232,10 +237,10 @@ always @(posedge CLK) begin
 				end
 
 			VGAWAIT:
-				state <= VGAREAD;
+				if (SYS_CE) state <= VGAREAD;
 
 			VGAREAD:
-				begin
+				if (SYS_CE) begin
 					vga_ram  <= 1'b1;
 					vga_bcnt <= vga_bcnt - 1'd1;
 					vga_be   <= {1'b0, vga_be[3:1]};
@@ -286,7 +291,7 @@ always @(posedge CLK) begin
 				end
 
 			VGAWRITE:
-				begin
+				if (SYS_CE) begin
 					vga_bcnt   <= vga_bcnt - 1'd1;
 					vga_be     <= {1'b0, vga_be[3:1]};
 					vga_ba     <= vga_ba + 1'd1;

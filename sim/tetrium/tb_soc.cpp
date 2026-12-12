@@ -6,7 +6,7 @@
 // CMOS / floppy configuration through the mgmt bus, PS/2 keyboard host side; IDE: ide.cpp port
 // (hdd image, -hd).  usage: Vsoc_sim [-rom <dir with boot0.rom boot1.rom>] [-hd <image>]
 //        [-mhz N] [-lat ns] [-cycles N] [-nowin] [-shot file.ppm]
-//        [-cdiv N] (CPU clock = clk / 2^N) [-cdivsw C] (step the divider every C cycles)
+//        [-cdiv N] (CPU clock = clk_cpu / 2^N) [-cdivsw C] (step the divider every C cycles)
 #include "Vsoc_sim.h"
 #include "verilated.h"
 #include "verilated_save.h"
@@ -23,7 +23,7 @@
 #include "ide_hps.h"
 
 static Vsoc_sim *top;
-static uint64_t cyc = 0, nret = 0;
+static uint64_t cyc = 0, nret = 0, fcyc = 0;   // fcyc: clk_cpu cycles (DDR3 port, memory path)
 static double mhz_g = 33.333333;
 #ifdef _WIN32
 double sc_time_stamp() { return (double)cyc; }   // no weak default on MinGW
@@ -65,16 +65,16 @@ static void ddr_post() {                // after the edge: model state and next-
             if (acc_be >> b & 1) w = (w & ~(0xFFull << (8 * b))) | (acc_d & (0xFFull << (8 * b)));
     }
     if (acc_wr && !drq.empty()) { fprintf(stderr, "DDR model: write accepted with reads outstanding\n"); exit(1); }
-    if (acc_rd) drq.push_back({acc_a, acc_bc, cyc + ddr_lat});
+    if (acc_rd) drq.push_back({acc_a, acc_bc, fcyc + ddr_lat});
     top->DDRAM_DOUT_READY = 0;
-    if (!drq.empty() && cyc >= drq.front().t) {
+    if (!drq.empty() && fcyc >= drq.front().t) {
         DdrRd &d = drq.front();
         top->DDRAM_DOUT = ddr[d.a & (DDR_WORDS - 1)];
         top->DDRAM_DOUT_READY = 1;
         d.a++;
         if (--d.left <= 0) {
             drq.pop_front();
-            if (!drq.empty() && drq.front().t <= cyc) drq.front().t = cyc + 1;
+            if (!drq.empty() && drq.front().t <= fcyc) drq.front().t = fcyc + 1;
         }
     }
     top->DDRAM_BUSY = drq.size() >= 2;
@@ -420,11 +420,10 @@ static void mchk_pre() {
     mchk_edge(mc_r, mc_w, mc_a, mc_wd, mc_be, mc_bc);
 }
 // ---------------------------------------------------------------- main loop
-static void sys_edge() {
+static void sys_edge() {                // at clk_cpu's mid-cycle edge (see tick)
     if (top->dbg_vga_we) {
         vga_shadow[top->dbg_vga_addr] = top->dbg_vga_data;
     }
-    ddr_post();
     kbd_host();
     ms_host();
     if (top->dbg_io_wr) {
@@ -495,15 +494,23 @@ static void sys_edge() {
 // one clk_sys cycle = two clk_vga cycles: sys+vga rise, vga fall, sys fall + vga rise, vga fall
 static long long cdivsw = 0;
 static void tick() {
+    // clk_cpu edge at the clk edge: memory path and core
     ddr_pre();
     if (cdivsw && cyc && cyc % cdivsw == 0) top->cpu_clk_div = (top->cpu_clk_div + 1) & 3;
     top->clk = 1; top->clk_vga = 1; top->eval();
-    cyc++;
+    cyc++; fcyc++;
+    ddr_post();
+    video_tick();
+    if (top->dbg_retire) nret++;
+    top->clk_vga = 0; top->eval();
+    // clk_cpu's mid-cycle edge: memory path and core; system-side strobes as the system takes
+    // them at the next clk edge (from the CPU-clock side they start at either clk_cpu edge)
+    ddr_pre();
+    top->clk = 0; top->clk_vga = 1; top->eval();
+    fcyc++;
+    ddr_post();
     video_tick();
     sys_edge();
-    top->clk_vga = 0; top->eval();
-    top->clk = 0; top->clk_vga = 1; top->eval();
-    video_tick();
     top->clk_vga = 0; top->eval();
 }
 
@@ -541,7 +548,7 @@ int main(int argc, char **argv) {
         }
     }
     mhz_g = mhz;
-    ddr_lat = (int)(lat_ns * 1e-9 * mhz * 1e6 + 0.999);  // first-word latency (default ~120 ns)
+    ddr_lat = (int)(lat_ns * 1e-9 * 2 * mhz * 1e6 + 0.999);   // (clk_cpu cycles)  // first-word latency (default ~120 ns)
     top = new Vsoc_sim;
     top->clock_rate = (uint32_t)(mhz * 1e6);
     top->cpu_clk_div = cdiv;

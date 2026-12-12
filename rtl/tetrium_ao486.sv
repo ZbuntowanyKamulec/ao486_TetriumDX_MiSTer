@@ -21,8 +21,10 @@
 //    unit; DMA writes snoop the core's caches
 //  * the i486 reset fetch (FFFFFFF0): FFFE0000-FFFFFFFF aliases E0000-FFFFF (AT chipset)
 //  * shutdown (triple fault) resets the core, as AT boards do
-//  * CPU clock = clk / 2^clk_div: the core runs on a gated copy of clk (a clock control block,
-//    no clock enable inside the core); see "CPU clock" below
+//  * clocks: the core, this bridge and the memory path (ram_direct, DDR3) run on clk_cpu =
+//    2 x clk; the ao486 system (I/O, interrupt controller, ISA DMA, VGA) runs on clk. CPU clock
+//    = clk_cpu / 2^clk_div through a gated clock (a clock control block, no clock enable inside
+//    the core); see "Clocks" below
 `include "tetrium_cfg.svh"
 module tetrium_ao486 #(
     // below 1 MB: A0000-BFFFF (VGA) uncached and write-combined, the rest cached
@@ -30,15 +32,18 @@ module tetrium_ao486 #(
     parameter logic [63:0] WCOMB     = 64'h0000_FF00_0000_0000
 ) (
     input  logic        clk,
+    input  logic        clk_cpu,        // 2 x clk, rising edges aligned (same PLL)
+    output logic        sys_ph,         // clk_cpu cycle that ends with a clk edge (to ram_direct)
     input  logic        rst_n,
-    input  logic [1:0]  clk_div,        // CPU clock = clk / 1, 2, 4, 8
+    input  logic [1:0]  clk_div,        // CPU clock = clk_cpu / 1, 2, 4, 8
 
     input  logic        a20_enable,
-    input  logic        cache_disable,
+    input  logic        cache_disable,  // ao486's L1 off: ignored (Tetrium's caches follow CR0.CD / NW)
 
     input  logic        interrupt_do,
     input  logic [7:0]  interrupt_vector,
     output logic        interrupt_done,
+    output logic        irq13,          // x87 error (TetriumDX FERR#), to the PIC
 
     output logic [28:0] avm_address,
     output logic [63:0] avm_writedata,
@@ -84,53 +89,67 @@ module tetrium_ao486 #(
   logic        snoop_v;
   logic [31:4] snoop_line;
   logic        rst_q, core_rst;
+  logic        ferr, ignne;       // x87 FERR# / IGNNE# (the board logic below)
 
-  always_ff @(posedge clk) rst_q <= !rst_n;
-  always_ff @(posedge clk) core_rst <= rst_q || shutdown;
+  always_ff @(posedge clk_cpu) rst_q <= !rst_n;
+  always_ff @(posedge clk_cpu) core_rst <= rst_q || shutdown;
 
-  // ------------------------------------------------------------------ CPU clock
-  // cpu_ce is high in the clk cycles that end with a core clock edge (every 2^clk_div-th); the
-  // clock gate passes those edges only. Everything else here stays on clk and deals with the
-  // core only in cpu_ce cycles: core requests are taken and acks / snoops handed over in them,
-  // and read data that arrives faster than the core takes it waits in the ack FIFO. The core's
-  // bus outputs come from its registers, so they are stable between its edges. With clk_div = 0
-  // cpu_ce stays high and the timing is the same as without the gate.
+  // ------------------------------------------------------------------ Clocks
+  // Everything here runs on clk_cpu. ph is high in the clk_cpu cycle that ends with a clk edge:
+  // what goes to the system (io_*_do, interrupt_done, dma_waitrequest / readdatavalid) changes
+  // only at clk_cpu edges and stays until a ph edge, and what comes from it (io_*_done, DMA
+  // requests) is taken only at ph edges, so each strobe is seen once on both sides.
+  // CPU clock: cpu_ce is high in the clk_cpu cycles that end with a core clock edge; the clock
+  // gate passes those edges only. clk_div 0: every clk_cpu cycle; n > 0: every 2^(n-1)-th clk
+  // cycle (ph cycles only, so a DMA write's snoop can reach the core at the write). The core's
+  // bus outputs come from its registers, so they are stable between its edges; it deals with the
+  // bridge only in cpu_ce cycles, and read data that comes faster waits in the ack FIFO.
+  logic       tg = 1'b0, tg_f = 1'b0;
+  always_ff @(posedge clk) tg <= !tg;
+  always_ff @(posedge clk_cpu) tg_f <= tg;
+  wire        ph = (tg == tg_f);
+  assign sys_ph = ph;
+
+  wire  [1:0] clk_div_b = (clk_div == 2'd0) ? 2'd0 : clk_div - 2'd1;
   logic [2:0] dv_cnt;
-  logic       cpu_ce, clk_cpu;
-  wire  [2:0] dv_nx = (dv_cnt == 3'd0) ? 3'((4'd1 << clk_div) - 4'd1) : dv_cnt - 3'd1;
-  always_ff @(posedge clk) begin
-    dv_cnt <= dv_nx;
-    cpu_ce <= (dv_nx == 3'd0);
-  end
-  tetrium_clkgate u_cg (.clk, .en(cpu_ce), .gclk(clk_cpu));
+  logic       dv_ce, clk_core;
+  wire  [2:0] dv_nx = (dv_cnt == 3'd0) ? 3'((4'd1 << clk_div_b) - 4'd1) : dv_cnt - 3'd1;
+  always_ff @(posedge clk_cpu)
+    if (ph) begin
+      dv_cnt <= dv_nx;
+      dv_ce  <= (dv_nx == 3'd0);
+    end
+  wire        cpu_ce = (clk_div == 2'd0) || (ph && dv_ce);
+  tetrium_clkgate u_cg (.clk(clk_cpu), .en(cpu_ce), .gclk(clk_core));
 
   // RESET_CR0: caches on from reset. The ao486 BIOS (Bochs BIOS) never clears CR0.CD / NW
   // (ao486's own CPU ignores them); with the i486 reset value every miss would stay unfilled
   // (about 3.5x slower even with a fast bus). Software that sets CD later is still obeyed.
   tetrium_top #(.CACHEABLE(CACHEABLE), .WCOMB(WCOMB), .BUS_DW(64), .RESET_CR0(32'h0000_0010)) u_cpu (
-      .clk(clk_cpu), .rst(core_rst),
+      .clk(clk_core), .rst(core_rst),
       .wb_cyc, .wb_stb, .wb_we, .wb_adr, .wb_sel, .wb_dato, .wb_tga, .wb_lock,
       .wb_dati, .wb_ack, .wb_stall,
       .intr(interrupt_do), .nmi(1'b0), .a20m(!a20_enable),
       .snoop_v, .snoop_line, .flush(1'b0), .cflush, .cwback,
-      .halted, .shutdown);
+      .halted, .shutdown, .ferr, .ignne);
 
   // ------------------------------------------------------------------ bridge
-  typedef enum logic [2:0] {S_IDLE, S_RD, S_IO, S_INTA, S_DMAR, S_DMAW} st_t;
+  typedef enum logic [2:0] {S_IDLE, S_RD, S_IO, S_INTA, S_DMAR, S_DMAG, S_DMAV, S_DMAW} st_t;
   st_t         st;
   logic [4:0]  r_n;          // beats of the current read burst
   logic [4:0]  r_acc;        // core requests taken for it
   logic [4:0]  r_got;        // data beats returned
   logic        io_go, io_we_q;
   logic [2:0]  io_lane;
-  logic [1:0]  dma_cool;     // the DMA controller's request drops two cycles after the grant
+  logic [1:0]  dma_cool;     // the DMA controller's request drops two clk cycles after the grant
+  logic [15:0] dma_rdq;      // DMA read data, held for the system side
 
   wire req    = wb_cyc && wb_stb && cpu_ce;   // a core request that can be taken this cycle
   wire take   = req && !wb_stall;
   wire l2_ok  = avm_idle && !avm_waitrequest;
   wire fill   = !wb_we && (wb_sel == 8'hFF);
   wire dma_rq = (dma_read || dma_write) && (dma_cool == 2'd0) && !wb_lock;
-  wire dma_go = dma_rq && (cpu_ce || !dma_write);  // a DMA write's snoop goes to the core with it
+  wire dma_go = dma_rq && ph && (cpu_ce || !dma_write);  // a DMA write's snoop goes to the core with it
   wire take_dma = (st == S_IDLE) && dma_go && l2_ok;
   wire mem_rq = req && (wb_tga == 2'd0);
 
@@ -194,7 +213,7 @@ module tetrium_ao486 #(
       S_IDLE: aq_push = take && (wb_tga == 2'd0) && wb_we;   // writes: acked when taken
       S_RD:   aq_push = avm_readdatavalid;
       S_IO: begin
-        aq_push = io_we_q ? io_write_done : io_read_done;
+        aq_push = ph && (io_we_q ? io_write_done : io_read_done);
         aq_in   = 64'({32'h0, io_read_data} << {io_lane, 3'b000});
       end
       S_INTA: begin
@@ -204,12 +223,12 @@ module tetrium_ao486 #(
       default: ;
     endcase
   end
-  tetrium_lutram #(.AW(QA), .DW(64)) u_aq (.clk, .clr(1'b0), .we(aq_push), .waddr(aq_wp),
+  tetrium_lutram #(.AW(QA), .DW(64)) u_aq (.clk(clk_cpu), .clr(1'b0), .we(aq_push), .waddr(aq_wp),
       .wdata(aq_in), .raddr(aq_rp), .rdata(wb_dati));
   assign wb_ack = (aq_n != '0) && (pend != '0);
   wire aq_pop = cpu_ce && wb_ack;
 
-  always_ff @(posedge clk) begin
+  always_ff @(posedge clk_cpu) begin
     if (core_rst) begin
       aq_wp <= '0; aq_rp <= '0; aq_n <= '0; pend <= '0;
     end else begin
@@ -220,21 +239,38 @@ module tetrium_ao486 #(
     end
   end
 
+  // the PC/AT board's x87 error logic (TetriumDX; ferr stays 0 without the FPU): FERR# rising
+  // sets IRQ 13 (level, until OUT F0h); OUT F0h while FERR# is up also sets the IGNNE# latch,
+  // which inactive FERR# clears. Sampled at core edges (cpu_ce), as the core sees them.
+  logic fe_q;
+  wire  out_f0 = take && (wb_tga == 2'd1) && wb_we && ({wb_adr[15:3], sel_lo} == 16'h00F0);
+  always_ff @(posedge clk_cpu)
+    if (core_rst) begin
+      irq13 <= 1'b0; ignne <= 1'b0; fe_q <= 1'b0;
+    end else if (cpu_ce) begin
+      fe_q <= ferr;
+      if (ferr && !fe_q)  irq13 <= 1'b1;
+      else if (out_f0)    irq13 <= 1'b0;
+      if (!ferr)              ignne <= 1'b0;
+      else if (out_f0 && fe_q) ignne <= 1'b1;
+    end
+
   assign snoop_v    = take_dma && dma_write;
   assign snoop_line = {8'h00, dma_address[23:4]};
 
-  assign dma_waitrequest   = !(st == S_DMAR || st == S_DMAW);
-  assign dma_readdatavalid = (st == S_DMAR) && avm_readdatavalid;
-  assign dma_readdata      = dma_16bit ? avm_readdata[{dma_address[2:1], 4'b0000} +: 16]
-                                       : {8'h00, avm_readdata[{dma_address[2:0], 3'b000} +: 8]};
+  // DMA: a grant (S_DMAW, or S_DMAR..S_DMAV for a read) starts at a ph edge; the read data is
+  // held in dma_rdq and shown for one whole clk cycle (S_DMAV, from a ph edge to the next)
+  assign dma_waitrequest   = !(st == S_DMAR || st == S_DMAG || st == S_DMAV || st == S_DMAW);
+  assign dma_readdatavalid = (st == S_DMAV);
+  assign dma_readdata      = dma_rdq;
 
   assign io_read_do  = io_go && !io_we_q;
   assign io_write_do = io_go && io_we_q;
 
-  always_ff @(posedge clk) begin
-    io_go          <= 1'b0;
-    interrupt_done <= 1'b0;
-    if (dma_cool != 2'd0) dma_cool <= dma_cool - 2'd1;
+  always_ff @(posedge clk_cpu) begin
+    if (ph) io_go          <= 1'b0;    // (strobes to the system: seen at one clk edge)
+    if (ph) interrupt_done <= 1'b0;
+    if (ph && dma_cool != 2'd0) dma_cool <= dma_cool - 2'd1;
     if (rst_q) begin
       st <= S_IDLE;
       dma_cool <= 2'd0;
@@ -267,17 +303,26 @@ module tetrium_ao486 #(
           if (r_got + 5'(avm_readdatavalid) == r_n && r_acc + 5'(take) == r_n) st <= S_IDLE;
         end
         S_IO:
-          if (io_we_q ? io_write_done : io_read_done) st <= S_IDLE;
+          if (ph && (io_we_q ? io_write_done : io_read_done)) st <= S_IDLE;
         S_INTA: begin
           interrupt_done <= 1'b1;
           st <= S_IDLE;
         end
-        S_DMAW: begin
-          st <= S_IDLE;
-          dma_cool <= 2'd2;
-        end
+        S_DMAW:
+          if (ph) begin
+            st <= S_IDLE;
+            dma_cool <= 2'd2;
+          end
         S_DMAR:
           if (avm_readdatavalid) begin
+            dma_rdq <= dma_16bit ? avm_readdata[{dma_address[2:1], 4'b0000} +: 16]
+                                 : {8'h00, avm_readdata[{dma_address[2:0], 3'b000} +: 8]};
+            st <= ph ? S_DMAV : S_DMAG;
+          end
+        S_DMAG:
+          if (ph) st <= S_DMAV;
+        S_DMAV:
+          if (ph) begin
             st <= S_IDLE;
             dma_cool <= 2'd2;
           end
@@ -287,7 +332,7 @@ module tetrium_ao486 #(
   end
 
 `ifdef SIM
-  always_ff @(posedge clk)
+  always_ff @(posedge clk_cpu)
     if (!core_rst && aq_push && !aq_pop && aq_n == (QA+1)'(FB))
       $fatal(1, "tetrium_ao486: ack FIFO overflow (st %0d pend %0d tga %0d we %0d sel %h r_n %0d r_acc %0d r_got %0d)",
              st, pend, wb_tga, wb_we, wb_sel, r_n, r_acc, r_got);
