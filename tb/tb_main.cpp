@@ -139,8 +139,8 @@ struct Bus {
 // Works in chunks of 1-16 bytes with random gaps; every line written is snooped
 // (snoop_v, one line per cycle, after its bytes are in memory); when the last chunk's
 // snoops are out, the flag dword is written (and snooped).  PRNG: x = x * 25173 + 13849
-// (16 bit), byte = x >> 8.  DMANOISE=N: also a spurious snoop of a random line in
-// 10000-6FFFF about every N cycles.
+// (16 bit), byte = x >> 8.  DMANOISE=N: also a spurious snoop about every N
+// cycles, mostly of a line the core used lately, else of a random one in 10000-6FFFF.
 struct Dma {
     uint8_t r[24] = {0};
     bool act = false, fl = false;
@@ -150,6 +150,7 @@ struct Dma {
     std::deque<uint32_t> snq;
     uint32_t rs = 7;
     long n_dma = 0, n_snoop = 0;
+    uint32_t hot[16] = {0}; int hp = 0;      // addresses lately on the bus (>> 4), for DMANOISE
     uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
     uint32_t r32(int o) { return r[o] | r[o + 1] << 8 | r[o + 2] << 16 | (uint32_t)r[o + 3] << 24; }
     void reset(uint32_t seed) { act = false; snq.clear(); rs = seed | 1; memset(r, 0, sizeof r); }
@@ -189,7 +190,12 @@ struct Dma {
         sv = false;
         static const bool nosn = getenv("DMANOSNOOP") != nullptr;          // (test check: must fail)
         if (!snq.empty()) { sv = !nosn; sl = snq.front(); snq.pop_front(); n_snoop++; }
-        else if (noise && rnd() % noise == 0) { sv = true; sl = (0x10000 + rnd() % 0x60000) >> 4; }
+        else if (noise && rnd() % noise == 0) {
+            // (mostly a block of a 128-byte line the core used lately: its fills and the code it runs)
+            sv = true; n_snoop++;
+            const uint32_t h = hot[rnd() % 16];
+            sl = (rnd() & 7) ? (h & ~7u) | (rnd() & 7) : (0x10000 + rnd() % 0x60000) >> 4;
+        }
     }
 };
 
@@ -314,6 +320,7 @@ struct Sim {
                 else { i13_p = false; inta_v = 0x75; }
                 top->intr = 0; n_inta++; inta_seen = true; inta_ecx = top->dbg_gpr[1];
             }
+            if (top->wb_tga == 0) { dma.hot[dma.hp & 15] = ((uint32_t)top->wb_adr << AB) >> 4; dma.hp++; }
             long t = cyc + (bus.rnd ? 1 + (bus.rnd32() % 4) : bus.lat);
             if (t <= bus.last_ack) t = bus.last_ack + 1;
             bus.last_ack = t;
@@ -1127,6 +1134,16 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                 }
                 if (r & REF_STEP_HALT) post.eip++;         // the model stays on the HLT
                 char buf[600]; int bl = 0; buf[0] = 0;
+                // LOCKTRPG: with paging on, MOV r32, TR6 / TR7 (the model's TLB does not know the pages the
+                // core walked) and MOV r32, GS:[m] (it translates without the entries written through TR6)
+                // give the model the core's value; the test checks them itself
+                static const bool trpg = getenv("LOCKTRPG") != nullptr;
+                if (trpg && !inj && (pre.creg0 >> 31)) {
+                    const int gr = (ib[0] == 0x0F && ib[1] == 0x24 && ib[2] >= 0xF0) ? (ib[2] & 7) :
+                                   (ib[0] == 0x65 && ib[1] == 0x8B) ? ((ib[2] >> 3) & 7) :
+                                   (ib[0] == 0x65 && ib[1] == 0xA1) ? 0 : -1;
+                    if (gr >= 0) { post.gpr[gr] = dg[gr]; ref_set_gpr(gr, dg[gr]); }
+                }
                 // registers
                 for (int k = 0; k < 8; k++)
                     if (post.gpr[k] != dg[k])

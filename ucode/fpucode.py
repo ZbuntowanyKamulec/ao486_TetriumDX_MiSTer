@@ -134,6 +134,8 @@ CONDS = ['T', 'SF', 'PUSHF', 'XZ', 'YZ', 'XD', 'YD', 'XI', 'YI', 'XN', 'YN', 'XS
          'GT', 'IEUM', 'PUSHE', 'SPEC2', 'SPCZ', 'RSPC', 'FLDU', 'SFX', 'PUSHSF', 'BADJ', 'E0', 'EI',
          'RNEG', 'XS', 'IBIG', 'IHI', 'ISGN', 'SQX', 'DLT', 'DM1', 'DBIG', 'QODD', 'XPD', 'YS', 'EBIG',
          'XGE1', 'XGEH', 'XOOR', 'XTNY', 'Q1', 'F0', 'F1', 'F2', 'XLTQ', 'XLTE', 'WRB', 'BZN', 'SFXZ', 'BZR']
+# (the exponent conditions XGE1 .. XLTE, IBIG, DLT, DM1, DBIG are registered: not in the word right after one that
+#  writes X.e (DLT / DM1 / DBIG: or Y.e), checked by fpmodel.py)
 # (XGE1 X.e >= 3FFFh, XGEH >= 3FFEh, XOOR >= 403Eh (|x| >= 2^63), XTNY <= 3FBBh, XLTQ <= 3FFCh (|x| < 1/4), XLTE <= 3FFBh (< 1/8); WRB: the pending exceptions block a register write;
 #  Q1: quotient bit 1 (qh[1]); F0-F2: the microcode flags; BZN: a borrow or a nonzero R not normalized
 #  (after ADD: the sum needs NEGR / NORM before RND; an exact zero sum is rounded by RND: its sign by CW.RC))
@@ -646,7 +648,7 @@ def prem_stubs():
                   L('fpr_xz'), U('FLGIF', imm=DE, cond='YD'), JMP('fpr_a')]
         p += [L(nm + '_s'), BR('SF', 'fpr_uf'), BR('UNS2', 'fpr_inv'), BR('NAN2', 'fpr_nan'), BR('XI', 'fpr_inv'),
               BR('YI', 'fpr_yi'), BR('YZ', 'fpr_inv'), BR('XZ', 'fpr_xz'), U('FLGIF', imm=DE, cond='DEN2'),
-              U('NORM', 'X'), JMP(go, 'NORM', 'Y')]
+              U('NORM', 'X'), U('NORM', 'Y'), JMP(go)]      # (DLT: not right after the write of Y.e)
     return p
 
 
@@ -916,7 +918,7 @@ PROG_T = horner_chain() + [
     # nearest (FPREM1's loop), R = r (unnormalized), Y = r normalized, Y.s = zs (x.s, inverted when the
     # quotient was rounded up), qh = n (the quotient's low bits); |x| < 1/2: r = x, n = 0.  Then z = r^2 at the
     # scale 0 (MULR, DENR RY), r kept in T0.  sin = r S(z), cos = C(z) (S, C at the scale -1, c0 = 1 split);
-    # signs: f0 = zs, f1 = x.s.  PE always (set by the CALL trig_z word: the 67-bit kernels can come out exact
+    # signs: f0 = zs, f1 = x.s.  (trig_red's first word tests DLT: Y loaded a word before the call.)  PE always (set by the CALL trig_z word: the 67-bit kernels can come out exact
     # just above the tiny cutoff, e.g. tan(2^-54))
     L('trig_red'), BR('DLT', 'trs_small', 'REM', 'INIT'), BR('DM1', 'trr_t'), U('DIVL'),
     L('trr_t'), U('ADD'), BR('RNEG', 'trr_dn'),
@@ -930,7 +932,7 @@ PROG_T = horner_chain() + [
     L('trg_oor'), END(0, 'CC', 'C2Z', 1),
     # FSIN: n even: sin(r), sign zs ^ n1; odd: cos(r), sign x.s ^ n1
     L('fsin'), U('LD', 'X', 'ST0'), BR('SFX', 'fsin_s', 'CC', 'C2Z', 0), BR('XOOR', 'trg_oor', 'UFC', 1, 'XS'),
-    BR('XTNY', 'fsin_t', 'KP', 'B', imm='P66'), CALL('trig_red', 'LD', 'Y', 'K'), CALL('trig_z', 'FLG', imm=PE),
+    BR('XTNY', 'fsin_t', 'KP', 'B', imm='P66'), U('LD', 'Y', 'K'), CALL('trig_red'), CALL('trig_z', 'FLG', imm=PE),
     BR('QODD', 'fsin_o', 'UFC', 0, 'Q1', 1), CALL('ksin'), ENDC('RSPC', 'rnd_pc', 'WR', 'ST0', 'R'),
     L('fsin_o'), U('UFC', 0, 'F1'), U('UFC', 0, 'Q1', 1), CALL('kcos'), ENDC('RSPC', 'rnd_pc', 'WR', 'ST0', 'R'),
     L('fsin_s'), U('CC', 'C2Z', 0), BR('SF', 'uf_st0'), BR('XU', 'm_inv'), BR('XN', 'frnd_n'), BR('XZ', 'frnd_a'),
@@ -939,7 +941,7 @@ PROG_T = horner_chain() + [
     L('fsin_t'), U('FLG', imm=PE), JMP('frnd_a'),
     # FCOS: n even: cos(r), sign n1; odd: sin(r), sign zs ^ x.s ^ !n1
     L('fcos'), U('LD', 'X', 'ST0'), BR('SFX', 'fcos_s', 'CC', 'C2Z', 0), BR('XOOR', 'trg_oor', 'UFC', 1, 'XS'),
-    BR('XTNY', 'fcos_t', 'KP', 'B', imm='P66'), CALL('trig_red', 'LD', 'Y', 'K'), CALL('trig_z', 'FLG', imm=PE),
+    BR('XTNY', 'fcos_t', 'KP', 'B', imm='P66'), U('LD', 'Y', 'K'), CALL('trig_red'), CALL('trig_z', 'FLG', imm=PE),
     BR('QODD', 'fcos_o', 'UFC', 0, 'Q1'), CALL('kcos'), ENDC('RSPC', 'rnd_pc', 'WR', 'ST0', 'R'),
     L('fcos_o'), U('UFC', 0, 'F1', 1), U('UFC', 0, 'Q1', 1), U('UFC', 0, 'T', 1), CALL('ksin'),
     ENDC('RSPC', 'rnd_pc', 'WR', 'ST0', 'R'),
@@ -950,7 +952,7 @@ PROG_T = horner_chain() + [
     # FSINCOS: ST(0) = sin, push cos; the C(z) result first (T2), then r S(z) (z is gone after it)
     L('fsincos'), U('LD', 'X', 'ST0'), BR('PUSHSF', 'trg_f', 'CC', 'C2Z', 0), BR('SFX', 'fscs_s'),
     BR('XOOR', 'trg_oor', 'UFC', 1, 'XS'), BR('XTNY', 'fscs_t', 'KP', 'B', imm='P66'),
-    CALL('trig_red', 'LD', 'Y', 'K'), CALL('trig_z', 'FLG', imm=PE), U('UFC', 2, 'F0'),
+    U('LD', 'Y', 'K'), CALL('trig_red'), CALL('trig_z', 'FLG', imm=PE), U('UFC', 2, 'F0'),
     BR('QODD', 'fscs_o', 'UFC', 0, 'Q1'), CALL('kcos'), CALLC('RSPC', 'rnd_pc'), U('WR', 'T2', 'R'),
     U('UFC', 0, 'F2'), U('UFC', 0, 'Q1', 1), CALL('ksin'), CALLC('RSPC', 'rnd_pc'), U('WR', 'ST0', 'R'),
     L('fscs_pt2'), U('KP', 'A', imm=10), U('LD', 'X', 'K'), END(0, 'WR', 'PUSH', 'XRAW'),
@@ -1072,9 +1074,10 @@ PROG_T = horner_chain() + [
     L('fpa_ns'), U('WR', 'ST0', 'YRAW'), U('WR', 'STI', 'XRAW'), U('NOP'), JMP('fpa_dv', 'LD2', 'ST0', 'STI'),
     L('fpa_sw'), U('UFC', 2, 'T'),
     L('fpa_dv'), U('NORM', 'X'), U('NORM', 'Y'), U('FMT', 'FIX'), U('DIVI', 'DIV67'), U('DIVL'), U('SGN', 'ZERO'),
-    U('RNDF', 'FIX'), U('NORM', 'RX'), BR('XTNY', 'fpa_t'), BR('XLTE', 'fpa_p'),
+    # (KP: 1/8's, for c >= 1, in the word between the write of X.e and XTNY)
+    U('RNDF', 'FIX'), U('NORM', 'RX'), U('KP', 'B', imm=KADDR['C8'] + 1), BR('XTNY', 'fpa_t'), BR('XLTE', 'fpa_p'),
     # (c >= 1: q to T0, the remainder q - c/8 to T1, D = 1 + q c/8)
-    U('WR', 'T0', 'R'), U('KP', 'B', imm=KADDR['C8'] + 1), U('LD', 'Y', 'K'), U('REM', 'INIT'), U('DIVL'), U('ADD'),
+    U('WR', 'T0', 'R'), U('LD', 'Y', 'K'), U('REM', 'INIT'), U('DIVL'), U('ADD'),
     U('REM', 'CADD'), U('ADD'), BR('RZ', 'fpa_z'), U('REM', 'EXP'), U('NORM', 'R'), U('WR', 'T1', 'R'),
     U('KP', 'A', imm=8), U('LD', 'X', 'K'), U('KP', 'BQ', imm='C8'), U('LD', 'Y', 'K'), U('MUL'), U('RNDF', 'FIX'),
     U('NORM', 'RY'), U('KP', 'A', imm='ONE'), U('LD', 'X', 'K'), U('ALIGN'), U('ADD'), U('NORM', 'RY'),
@@ -1178,8 +1181,23 @@ def konst(adj, i):
 
 
 
+def ktag(v):
+    """the class tags of an 80-bit register value (tetrium_fpu: the register RAM's bits 87:83):
+    {sign, infinity, zero, normal, normal of exponent 3000h-4FFFh}"""
+    s, e, m = v >> 79, (v >> 64) & 0x7FFF, v & ((1 << 64) - 1)
+    if e == 0:
+        c = 'zero' if m == 0 else 'den'
+    elif not m >> 63:
+        c = 'uns'
+    elif e == 0x7FFF:
+        c = 'inf' if m & ((1 << 63) - 1) == 0 else 'nan'
+    else:
+        c = 'norm'
+    return (s << 4) | ((c == 'inf') << 3) | ((c == 'zero') << 2) | ((c == 'norm') << 1) | (c == 'norm' and (e >> 12) in (3, 4))
+
+
 def kword(a):
-    """the register RAM's initial contents (83 bits) at address a"""
+    """the register RAM's initial contents (83 bits: the value and 3 low bits; ktag adds the tags) at address a"""
     if 16 <= a < 32:
         se, sig = konst((a >> 3) & 1, a & 7)
         return (se << 67) | (sig << 3)
@@ -1304,8 +1322,8 @@ def encode(w):
 
 
 def emit(outdir):
-    """rtl/gen/fpu_rom.hex (1536 x 40), fpu_disp.hex (1024 x 12: port swap, address), fpu_kon.hex (256 x 83:
-    the register RAM), fpu_defs.svh"""
+    """rtl/gen/fpu_rom.hex (1536 x 40), fpu_disp.hex (1024 x 12: port swap, address), fpu_kon.hex (256 x 88:
+    the register RAM, class tags in 87:83), fpu_defs.svh"""
     import os
     words, labels = assemble()
     assert len(words) <= ROM_N, 'microcode ROM full'
@@ -1314,7 +1332,7 @@ def emit(outdir):
             f.write('%010x\n' % (encode(words[i]) if i < len(words) else 0))
     with open(os.path.join(outdir, 'fpu_kon.hex'), 'w') as f:
         for a in range(256):
-            f.write('%021x\n' % kword(a))
+            f.write('%022x\n' % ((ktag(kword(a) >> 3) << 83) | kword(a)))
     with open(os.path.join(outdir, 'fpu_disp.hex'), 'w') as f:
         for v in dispatch_table(labels):
             f.write('%03x\n' % (v | (entry_swap(words, v) << 11)))

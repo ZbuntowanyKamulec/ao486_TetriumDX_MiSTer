@@ -628,16 +628,16 @@ index d713bd05a..97225b16f 100644
          case CPU_i486SX_SLENH:
              if (!EAX) {
                  EAX = 0x00000001;
-@@ -5313,6 +5343,48 @@ cpu_tr_read(int reg)
+@@ -5313,6 +5343,59 @@ cpu_tr_read(int reg)
      return _tr[reg];
  }
  
-+/* i486 TLB as seen through TR6 / TR7 (8 sets x 4 ways, pseudo-LRU).
++/* i486 TLB as seen through TR6 / TR7 (4 ways, pseudo-LRU), with Tetrium's 256 sets (i486: 8).
 +   86Box translates without a TLB; this models the TLB test operations only: entries
-+   written through TR6, flushed by a CR3 write, dropped by INVLPG.  It matches the i486
++   written through TR6, cleared by a CR3 write, dropped by INVLPG.  It matches the i486
 +   (and Tetrium) while paging is off. */
-+static uint32_t tlbt_tag[8][4], tlbt_pa[8][4];
-+static uint8_t  tlbt_at[8][4], tlbt_v[8], tlbt_lru[8];   /* at: D U W;  lru: B2 B1 B0 */
++static uint32_t tlbt_tag[256][4], tlbt_pa[256][4];
++static uint8_t  tlbt_at[256][4], tlbt_v[256], tlbt_lru[256];   /* at: D U W;  lru: B2 B1 B0 */
 +static void
 +tlbt_touch(int s, int w)
 +{
@@ -659,14 +659,25 @@ index d713bd05a..97225b16f 100644
 +cpu_tlbt_flush(void)
 +{
 +    memset(tlbt_v, 0, sizeof(tlbt_v));
++    memset(tlbt_tag, 0, sizeof(tlbt_tag));
++    memset(tlbt_pa, 0, sizeof(tlbt_pa));
++    memset(tlbt_at, 0, sizeof(tlbt_at));
++    memset(tlbt_lru, 0, sizeof(tlbt_lru));
 +}
 +void
 +cpu_tlbt_invlpg(uint32_t a)
 +{
-+    int s = (a >> 12) & 7;
++    int s = (a >> 12) & 0xff;
++    int f = -1;
 +    for (int i = 0; i < 4; i++)
-+        if (tlbt_tag[s][i] == (a >> 15))
++        if ((tlbt_v[s] >> i & 1) && tlbt_tag[s][i] == (a >> 20)) {
++            /* (in several ways: Tetrium leaves the first one's entry, invalid, in all of them) */
++            if (f < 0)
++                f = i;
++            tlbt_pa[s][i] = tlbt_pa[s][f];
++            tlbt_at[s][i] = tlbt_at[s][f];
 +            tlbt_v[s] &= ~(1 << i);
++        }
 +}
 +static int
 +tlbt_pm(uint32_t pr, int b)
@@ -677,16 +688,16 @@ index d713bd05a..97225b16f 100644
  void
  cpu_tr_write(int reg, uint32_t val)
  {
-@@ -5329,6 +5401,35 @@ cpu_tr_write(int reg, uint32_t val)
+@@ -5329,6 +5412,35 @@ cpu_tr_write(int reg, uint32_t val)
              break;
  
  
 +        case 6:
 +            if (is486 && !is586) {
-+                int s = (val >> 12) & 7;
++                int s = (val >> 12) & 0xff;
 +                if (!(val & 1)) {
 +                    int w = (_tr[7] & 0x10) ? ((_tr[7] >> 2) & 3) : tlbt_victim(s);
-+                    tlbt_tag[s][w] = val >> 15;
++                    tlbt_tag[s][w] = val >> 20;
 +                    tlbt_pa[s][w]  = _tr[7] & 0xfffffc00;
 +                    tlbt_at[s][w]  = (((val >> 10) & 1) << 2) | (((val >> 8) & 1) << 1) | ((val >> 6) & 1);
 +                    tlbt_v[s] = (tlbt_v[s] & ~(1 << w)) | (((val >> 11) & 1) << w);
@@ -694,7 +705,7 @@ index d713bd05a..97225b16f 100644
 +                } else {
 +                    int hit = -1;
 +                    for (int i = 3; i >= 0; i--)
-+                        if (tlbt_tag[s][i] == (val >> 15) && ((tlbt_v[s] >> i) & 1) == ((val >> 11) & 1) &&
++                        if (tlbt_tag[s][i] == (val >> 20) && ((tlbt_v[s] >> i) & 1) == ((val >> 11) & 1) &&
 +                            tlbt_pm(val >> 9, tlbt_at[s][i] >> 2 & 1) && tlbt_pm(val >> 7, tlbt_at[s][i] >> 1 & 1) &&
 +                            tlbt_pm(val >> 5, tlbt_at[s][i] & 1))
 +                            hit = i;

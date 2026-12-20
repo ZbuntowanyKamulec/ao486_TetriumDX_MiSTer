@@ -111,6 +111,7 @@ module tetrium_biu #(
   logic [1:0]  btga;
   logic [1:0]  lo_lane;     // byte lane of the first byte in its word
   logic [63:0] win;         // read window: the two words, filled as beats are acked
+  logic        dn;          // single access: all beats acked and in win (the *_done strobe; the job ends with it)
 
   wire busy = (jt != J_NONE);
   wire ws   = (jt == J_WS);
@@ -194,21 +195,31 @@ module tetrium_biu #(
   // must see code just written; the job order below also puts stores before fills)
   wire [3:0] outs_n = outs + (ws_beat ? 4'd1 : 4'd0) - ((ws && wb_ack) ? 4'd1 : 4'd0);
   wire ws_load  = ws && (!rq_v || ws_acc) && sb_v && (outs_n < 4'd8);
-  wire ws_end   = ws && !rq_v && (outs == 4'd0) && !sb_v;
-  wire start_ws = !busy && !io_req && !pw_req && !pw_lock && sb_v;
+  wire ws_end   = ws && !rq_v && (outs_n == 4'd0) && !sb_v;   // (with the last ack)
+  // (the walker locks the bus for all its accesses, from its first read to its last write; an I/O or INTA cycle
+  // starts with the store buffer empty, and E's uncached read is another uop's: the late
+  // io_req takes no part in the choice of the address, byte enables and data below)
+  wire start_ws = !busy && !pw_req && !pw_lock && sb_v;
   // next job (taken when the bus is idle)
   jt_t nj;
   always_comb begin
     if (pw_lock)                         nj = pw_req ? J_PW : J_NONE;
-    else if (lk_hold)                    nj = pw_req ? J_PW : sb_v ? J_WS : du_req ? J_DU : J_NONE;
-    else if (io_req)                     nj = J_IO;
     else if (pw_req)                     nj = J_PW;
     else if (sb_v)                       nj = J_WS;
+    else if (lk_hold)                    nj = du_req ? J_DU : J_NONE;
+    else if (io_req)                     nj = J_IO;
     else if (df_req && !gact)            nj = J_DF;
     else if (du_req)                     nj = J_DU;
     else if (if_req && if_ok && !gact)   nj = J_IF;
     else                                 nj = J_NONE;
   end
+`ifdef SIM
+  always_ff @(posedge clk)
+    if (!rst) begin
+      if (pw_req && !pw_lock) $fatal(1, "biu: a walker access without the lock");   // (the lock may also cover a held write: G1b)
+      if (io_req && (sb_v || ws || du_req || lk_hold)) $fatal(1, "biu: I/O with a store, an uncached read or a locked RMW pending");
+    end
+`endif
   wire fstart = !busy && (nj == J_DF || nj == J_IF);
   assign wr_busy = ws;
 
@@ -276,29 +287,27 @@ module tetrium_biu #(
     end
   end
 
-  assign du_done = (jt == J_DU) && lastack;
-  assign pw_done = (jt == J_PW) && lastack;
+  assign du_done = (jt == J_DU) && dn;
+  assign pw_done = (jt == J_PW) && dn;
   assign wb_lock = pw_lock || lk_hold;
-  assign io_done = (jt == J_IO) && lastack;
+  assign io_done = (jt == J_IO) && dn;
   assign sb_pop  = ws_load || start_ws;
 
   // assembled read result (valid with *_done): the bytes from the first byte's
   // lane on; the last piece comes straight from the bus
   logic [PW-1:0] pc_a;      // piece of the beat being acked
   always_comb begin
-    logic [63:0] wn;
     if (BB == 2)      pc_a = PW'(wb_dati);
     else if (BB == 4) pc_a = PW'(wb_dati);
     else              pc_a = PW'(wb_dati >> {ba[na[0]][(AB > 2 ? AB-1 : 2):2], 5'b00000});
-    wn = win;
-    wn[((BB == 2) ? pa : {1'b0, na[0]}) * PW +: PW] = pc_a;
-    rdata32 = 32'(wn >> {lo_lane, 3'b000});
+    // (all pieces are in win one cycle after the last ack: the result comes from registers)
+    rdata32 = 32'(win >> {lo_lane, 3'b000});
   end
 
   always_ff @(posedge clk) begin
     if (rst) begin
       jt <= J_NONE; ni <= '0; na <= '0; nb <= '0; bwe <= 1'b0; btga <= 2'd0; fm <= 1'b0;
-      rq_v <= 1'b0; outs <= '0; rq_h <= 1'b0;
+      rq_v <= 1'b0; outs <= '0; rq_h <= 1'b0; dn <= 1'b0;
     end else if (ws) begin
       outs <= outs_n;
       if (ws_load) begin
@@ -314,8 +323,11 @@ module tetrium_biu #(
           na <= na + 5'd1;
           win[((BB == 2) ? pa : {1'b0, na[0]}) * PW +: PW] <= pc_a;
         end
-        if (lastack) begin
-          jt <= J_NONE; ni <= '0; na <= '0;
+        // a fill ends with its last ack; a single access one cycle later, with its done strobe (the
+        // requester sees it and moves on before the next arbitration)
+        if (lastack && !fm) dn <= 1'b1;
+        if ((lastack && fm) || dn) begin
+          jt <= J_NONE; ni <= '0; na <= '0; dn <= 1'b0;
         end
       end else begin
         // arbitration
@@ -323,21 +335,17 @@ module tetrium_biu #(
         logic [31:2] l4;
         logic [1:0]  sz;
         logic        two, rd;
-        logic [31:0] d;
         logic [3:0]  bm;
         logic [7:0]  be8;
         logic [3:0]  pv;      // 16-bit bus: halves with bytes
-        l0 = du_lin; l4 = du_lin4; sz = du_sz; d = io_wdata; rd = 1'b1;
-        btga <= 2'd0;
-        if (nj == J_PW) begin
-          l0 = {pw_adr, 2'b00}; sz = 2'd2; d = pw_wdat; rd = !pw_we;    // (one aligned word: l4 unused)
-        end else if (nj == J_IO) begin
-          l0 = {16'h0, io_port}; l4 = {16'h0, io_port[15:2]} + 30'd1; sz = io_sz;
-          rd = !io_we;
-          btga <= io_inta ? 2'd2 : 2'd1;
-          // one acknowledge cycle, vector in the low byte
-          if (io_inta) begin l0 = '0; sz = (BB == 2) ? 2'd1 : 2'd2; end
-        end
+        // (by the requests that are early, not by nj)
+        l0 = {16'h0, io_port}; l4 = {16'h0, io_port[15:2]} + 30'd1; sz = io_sz;
+        // one acknowledge cycle, vector in the low byte
+        if (io_inta) begin l0 = '0; sz = (BB == 2) ? 2'd1 : 2'd2; end
+        if (du_req) begin l0 = du_lin; l4 = du_lin4; sz = du_sz; end
+        if (pw_lock) begin l0 = {pw_adr, 2'b00}; sz = 2'd2; end  // (one aligned word: l4 unused; under the lock only J_PW starts)
+        btga <= (nj != J_IO) ? 2'd0 : io_inta ? 2'd2 : 2'd1;
+        rd = !((nj == J_PW && pw_we) || (nj == J_IO && io_we));
         bm  = (sz == 2'd0) ? 4'b0001 : (sz == 2'd1) ? 4'b0011 : 4'b1111;
         be8 = 8'({4'b0000, bm} << l0[1:0]);
         two = |be8[7:4];
@@ -358,11 +366,13 @@ module tetrium_biu #(
           fsb <= (`DC_CWF && nj == J_DF) ? 5'((7'({df_cw, 2'b00}) & 7'(`LINE_B - 1)) >> AB) : 5'd0;
         end else begin
           // (write stream: the store buffer head, a write)
-          ba[0] <= (nj == J_WS) ? sb_adr : l0[31:2];
+          ba[0] <= start_ws ? sb_adr : l0[31:2];
           ba[1] <= l4;
-          bs[0] <= (nj == J_WS) ? sb_be : be8[3:0];
+          bs[0] <= start_ws ? sb_be : be8[3:0];
           bs[1] <= be8[7:4];
-          bd    <= (nj == J_WS) ? sb_dat : 32'({d, d} >> {~l0[1:0] + 2'd1, 3'b000});
+          // (write data: only writes use bd: a store, the walker's aligned word, or an I/O write's bytes
+          // rotated to their lanes; the job select does not reach the rotation)
+          bd    <= start_ws ? sb_dat : pw_lock ? pw_wdat : 32'({io_wdata, io_wdata} >> {~io_port[1:0] + 2'd1, 3'b000});
           bwe <= !rd || (nj == J_WS);
           if (BB == 2) begin
             bo <= (pv[0] || nj == J_WS) ? 2'd0 : 2'd1;

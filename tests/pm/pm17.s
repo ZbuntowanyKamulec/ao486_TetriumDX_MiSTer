@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 ZbuntowanyKamulec
-# L2 TLB (tetrium_mmu, L2TLB_AB): translations evicted from the 32-entry TLB but kept in the
-# L2 must follow the architectural invalidation rules.  64 data pages (2x the TLB) are
+# L2 TLB (tetrium_mmu, L2TLB_AB): translations no longer in the 32-entry D-TLB but kept in the
+# L2 must follow the architectural invalidation rules.  64 data pages (2x the D-TLB) are
 # read so the first ones live only in the L2, then:
 #   1 a PTE remapped + INVLPG: the new frame is read
 #   2 a PTE remapped + CR3 reload (no INVLPG): the new frame
@@ -9,7 +9,7 @@
 #     makes it writable again (+ INVLPG) and the write completes
 #   4 accessed bit cleared + INVLPG / + CR3 reload: the next read walks and sets it again
 #   5 dirty bit: a write through an L2 entry with D clear walks and sets D
-#   6 INVLPG of a page sharing the L2 entry of another (same index): both still correct
+#   6 INVLPG of a page sharing the L2 set of another: both still correct
 # Results go to the log (compared store by store in lockstep).
 .intel_syntax noprefix
 .macro gate off, sel, acc
@@ -140,7 +140,7 @@ pm32:
     mov  eax, [0x10000 + logp]
     hlt
 
-# read every AREA page (64 > 32 TLB entries), summing into the log's checksum
+# read every AREA page (64 > 32 D-TLB entries), summing into the log's checksum
 touch:
     xor  ecx, ecx
     xor  edx, edx

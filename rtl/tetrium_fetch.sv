@@ -20,17 +20,15 @@ module tetrium_fetch #(
     input  logic        redir_v,
     input  logic [31:0] redir_csb,     // code segment base of the redirect target
     input  logic        rm,            // real mode or V86 (registered copy): far predictions
-    input  logic [3:0]  csr_bid,       // block of a decode redirect: its code segment selector
-    output logic [15:0] csr_sel,
     input  logic [31:0] redir_ip,
-    input  logic        redir_nopred,
     input  logic        redir_rpush,   // return stack: push redir_rip (unpredicted CALL)
     input  logic        redir_rpop,    //               pop (unpredicted RET)
     input  logic [31:0] redir_rip,
     // predictor snapshot of the redirecting uop's block, per redirect source
-    // (the one read is selected by redir_src: 0 E / other, 1 A, 2 D)
-    input  logic [3:0]  rid_e, rid_a, rid_d,
-    input  logic [1:0]  redir_src,
+    // (the one read is selected by redir_a: 0 E / other, 1 A)
+    input  logic [3:0]  rid_e, rid_a,
+    input  logic        redir_a,
+    input  logic        boot,          // the first redirect after reset (the ring holds no snapshot yet)
     input  logic        ce_push,       // near CALL / RET completed in E (committed return stack)
     input  logic        ce_pop,
     input  logic [31:0] ce_rip,
@@ -74,34 +72,33 @@ module tetrium_fetch #(
     input  logic [31:4] snp_line,
     input  logic        wsn_v,         // a store is accepted from W this cycle
     input  logic        w_occ,         // W holds a store
-    input  logic [31:3] wsn_l0,        // 8-byte blocks of its bytes
-    input  logic [31:3] wsn_l1,
-    input  logic        est_v,         // the uop in E stores to blocks est_l0 / est_l1
-    input  logic        est_vp,        // ... or may (an x87 store waiting for its data): fill poison only
+    input  logic [31:3] wsn_l0,        // 8-byte block of its first byte
+    input  logic        wsn_nb,        // it reaches into the next block (w_lin4)
+    input  logic        w_two,         // it touches a second word, w_lin4
+    input  logic [31:3] w_lin4,
+    input  logic        est_v,         // the uop in E stores to block est_l0 (and the next: est_nb)
     input  logic [31:3] est_l0,        // (looked up one cycle ahead of W)
-    input  logic [31:3] est_l1,
+    input  logic        est_nb,
     input  logic        hold_w,
+    input  logic [31:0] w_d,           // the store in W: its data on the byte lanes, the byte enables of its
+    input  logic [3:0]  w_be0, w_be1,  //   two words, address bit 2 of the first one
+    input  logic        w_a2,
     output logic        smc_hit,       // the store hit a valid I-cache line (self-modifying code)
     output logic        snp_hit,       // an external snoop hit a valid I-cache line
-    output logic        smc_hold,      // hold W (invalidation queue filling up)
-    // paging: the fetch micro-TLB, walker (non-speculative: only once the pipeline has
-    // drained and decode waits for these bytes; it looks the TLB up first), page fault
+    output logic        smc_hold,      // hold W (an update of a line is pending)
+    // paging: the I-TLB, walker (non-speculative: only once the pipeline has
+    // drained and decode waits for these bytes; it looks the L2 TLB up first), page fault
     input  logic        pg,
     input  logic        cpl3,
     output logic [31:12] fl_a,
     input  logic        lpf_kill,
-    input  logic        tw_v,
-    input  logic [4:0]  tw_sw,
-    output logic        lt_v,          // LRU touch of the micro-TLB entry's TLB entry (pushed block)
-    output logic [4:0]  lt_sw,
     input  logic        fe_drained,
     output logic        f_req,
     input  logic        f_acc,         // the walker took the request
     input  logic        f_done,
     input  logic        w_ok,
     input  logic [2:0]  w_err,
-    input  logic [41:0] w_e,
-    input  logic [1:0]  w_way,
+    input  logic [24:0] w_e,
     output logic        ff_flt,        // fetch stopped at a page fault (error code, address)
     output logic [2:0]  ff_err,
     output logic [31:0] ff_lin,
@@ -122,9 +119,7 @@ module tetrium_fetch #(
   logic [31:0] f_bip;       // IP of the block's first byte (linear {f_lin[31:3], 000}; any
                             // value: the code segment base need not be a multiple of 8)
   logic [31:0] f_cs;               // code segment base
-  logic        f_nopred;
   logic        dv;          // BRAM output corresponds to f_lin
-  logic        poisoned;
   // I-cache geometry
   localparam int INW    = `IC_WAYS;
   localparam int LB     = $clog2(`LINE_B);
@@ -133,66 +128,91 @@ module tetrium_fetch #(
   localparam int ISETB  = IWB - LB;
   localparam int ITAGB  = 32 - IWB;
   initial assert (IWB <= 12) else $error("I-cache way larger than 4 KB (IC_KB / IC_WAYS)");
-  localparam int NSB    = `LINE_B / 8;                   // 8-byte sub-blocks per line
-  localparam int SBB    = (NSB > 1) ? $clog2(NSB) : 1;
   logic [ISETB-1:0] init_cnt;
 
-  // ---------------------------------------------------------------- fetch micro-TLB (paging)
-  // the translation of the page being fetched (tags are physical) from a micro-TLB of
-  // 2^FUT_SB entries, direct-mapped by linear[12 +: FUT_SB], LUT RAM {vpn, ppn, U, PCD}
-  // read in parallel with the I-tags; valid bits and the TLB way each entry copies (for
-  // the invalidation by a TLB write) in registers.  A fetch from a page it does not hold
-  // waits for a walk (S_FW: the walker's TLB lookup, else the L2 TLB / page tables), then
-  // fills it.  (No TLB port of its own: a fetch page change hit the TLB in ~2 % of the
-  // lookups in Doom)
-  localparam int FSB = `FUT_SB;
+  // ---------------------------------------------------------------- I-TLB (paging)
+  // the translation of the page being fetched (tags are physical) from an I-TLB of
+  // 2^ITLB_SB entries, direct-mapped by linear[12 +: ITLB_SB], LUT RAM {vpn, ppn, U, PCD}
+  // read at the read address rd_addr into registers (fq_*), as the I-tags: valid with dv (the
+  // LUT RAM read ahead of the tag compare and the way select was a worst path); valid bits in
+  // registers.  A fetch from a page it does not hold waits for a walk (S_FW: the walker's
+  // L2 TLB lookup, else the page tables), then fills it.
+  localparam int FSB = `ITLB_SB;
   localparam int FUN = 1 << FSB;
-  initial assert (FSB >= 1) else $error("FUT_SB must be at least 1");
-  logic [FUN-1:0] fu_v;
-  logic [1:0]     fu_way [FUN];
-  wire  [FSB-1:0] fu_i = f_lin[12 +: FSB];
-  logic           fu_we;
-  logic [FSB-1:0] fu_wa;
-  logic [41:0]    fu_wd, fu_r;
-  logic [1:0]     fu_ww;
-  tetrium_lutram #(.AW(FSB), .DW(42), .NR(1)) u_fut (
-      .clk, .clr(1'b0), .we(fu_we), .waddr(fu_wa), .wdata(fu_wd), .raddr(fu_i), .rdata(fu_r));
-  wire          lpf_v   = fu_v[fu_i];
-  wire [31:12]  lpf_vpn = fu_r[41:22];
-  wire [31:12]  lpf_ppn = fu_r[21:2];
-  wire          lpf_u   = fu_r[1];
-  wire          lpf_pcd = fu_r[0];
-  // one-hot AND-OR read: fu_way is also read whole (registers); an indexed read with a
-  // registered index makes Quartus add a RAM copy of the array (an M10K for 32 bits)
-  logic [1:0]   lpf_way;
-  always_comb begin
-    lpf_way = '0;
-    for (int fi = 0; fi < FUN; fi++) lpf_way |= fu_way[fi] & {2{fu_i == FSB'(fi)}};
+  initial assert (FSB >= 1) else $error("ITLB_SB must be at least 1");
+  logic [FUN-1:0] it_v;
+  logic [31:0]    rd_addr;               // speculative BRAM read address (next PC section)
+  wire  [FSB-1:0] it_i = rd_addr[12 +: FSB];
+  logic           it_we;
+  logic [FSB-1:0] it_wa;
+  logic [41:0]    it_wd, it_r;
+  tetrium_lutram #(.AW(FSB), .DW(42), .NR(1)) u_itlb (
+      .clk, .clr(1'b0), .we(it_we), .waddr(it_wa), .wdata(it_wd), .raddr(it_i), .rdata(it_r));
+  // the entry read, for f_lin when dv (dv lasts one cycle per read; a walk's write of the
+  // entries clears it).  Paging off: the page of rd_addr itself, so the physical page has no
+  // select after the register.  Invalidations in the read's cycle apply to the copy too
+  logic           fq_np, fq_v, fq_u, fq_pcd;
+  logic [31:12]   fq_vpn, fq_ppn;
+  localparam int  PTB = 8;               // partial tag bits (the tags section)
+  logic [PTB-1:0] fq_pt;                 // f_lin's partial tag
+  // (a way smaller than 4 KB: the tag's low bits are page offset bits)
+  wire  [31:0]    it_pa = {it_r[21:2], rd_addr[11:0]};
+  always_ff @(posedge clk) begin
+    fq_np  <= !pg;
+    fq_v   <= it_v[it_i] && !lpf_kill;
+    fq_vpn <= it_r[41:22];
+    fq_ppn <= pg ? it_r[21:2] : rd_addr[31:12];
+    fq_pt  <= pg ? (it_pa[IWB +: PTB] ^ it_pa[IWB + PTB +: PTB]) : (rd_addr[IWB +: PTB] ^ rd_addr[IWB + PTB +: PTB]);
+    fq_u   <= it_r[1];
+    fq_pcd <= it_r[0];
   end
-  wire         lp_ok = !pg || (lpf_v && (f_lin[31:12] == lpf_vpn) && (lpf_u || !cpl3));
-  wire [31:12] fppn  = pg ? lpf_ppn : f_lin[31:12];
+  // (paging as of the read: a change of CR0.PG / PE refetches)
+  wire         lp_ok = fq_np || (fq_v && (f_lin[31:12] == fq_vpn) && (fq_u || !cpl3));
+  wire [31:12] fppn  = fq_ppn;
   wire [31:0]  f_phy = {fppn, f_lin[11:0]};
+`ifdef SIM
+  // the same as a lookup with f_lin in this cycle (an invalidation in the cycle before included)
+  logic [41:0] ck_it [FUN];
+  logic        ck_pg;
+  wire  [41:0] ck_fr = ck_it[f_lin[12 +: FSB]];
+  wire         ck_ok = !pg || (it_v[f_lin[12 +: FSB]] && (f_lin[31:12] == ck_fr[41:22]) && (ck_fr[1] || !cpl3));
+  always_ff @(posedge clk) begin
+    ck_pg <= pg;
+    if (it_we) ck_it[it_wa] <= it_wd;
+    if (!rst && dv && f_valid && st == S_RUN && pg == ck_pg) begin
+      if (lp_ok != ck_ok) $fatal(1, "fetch: registered I-TLB hit differs (%08x: %0d / %0d)", f_lin, lp_ok, ck_ok);
+      if (lp_ok && (fppn != (pg ? ck_fr[21:2] : f_lin[31:12]) || (pg && fq_pcd != ck_fr[0])))
+        $fatal(1, "fetch: registered I-TLB entry differs (%08x)", f_lin);
+      if (fq_pt != (f_phy[IWB +: PTB] ^ f_phy[IWB + PTB +: PTB])) $fatal(1, "fetch: partial tag of the address differs (%08x)", f_lin);
+    end
+  end
+`endif
 
   // ---------------------------------------------------------------- tags
   // per way: the tag; read ports: external snoop, store line (E; the second line of a store
   // that spans two lines is looked up in W, which holds one cycle for it), and the fetch
   // port (the pair of half RAMs below).  No valid bit (20-bit entries fill an MLAB / LUT
-  // RAM width exactly): validity comes from the sub-block valid bits (a line is valid
-  // while any of its sub-blocks is).  The tags of a set's ways are always distinct, so a
+  // RAM width exactly): validity comes from the valid bits (u_lv).  The tags of a set's ways are always distinct, so a
   // tag match is one-hot without validity: the cache sweep writes distinct tags per way,
   // invalidations leave the tag, and a fill goes to the way whose tag matches, if any.
-  logic [31:0]      rd_addr;               // speculative BRAM read address (next PC section)
+  // The fetch port's data way comes from a partial tag alone, PTB = 8 bits: tag[7:0] ^ tag[15:8]
+  // (tag bit 0 = address bit 12).  The fetch RAM holds it in place of tag[7:0] (with the
+  // other bits the tag is still unique).  The ways of a set keep distinct partial tags: the sweep's
+  // differ in them, and a fill goes to the way whose partial tag matches, if any (lines whose
+  // pages are 0x101000 apart cannot both be in a set; the hash keeps 1 MB strides apart).
+  // The full tag match only decides the hit.
   logic [INW-1:0]   tag_we;
   logic [ISETB-1:0] tag_waddr;
   logic [ITAGB-1:0] tag_wdata;
-  logic             tag_wv;                // the fill is valid (not poisoned)
   logic [2*ITAGB-1:0] tag_rd [INW];
   logic [31:3]      lk_a;                  // store block looked up: E's first, or W's second line
-  logic [ITAGB-1:0] tag_fq [INW];          // fetch port (block RAM, read at rd_addr with the data)
+  logic [ITAGB-1:0] tag_fq [INW];          // fetch port (block RAM, read at rd_addr with the data): {tag[ITAGB-1:PTB], partial tag}
+  wire  [ITAGB-1:0] tag_wdf = {tag_wdata[ITAGB-1:PTB], tag_wdata[PTB-1:0] ^ tag_wdata[PTB +: PTB]};
   generate
   for (w = 0; w < INW; w = w + 1) begin : g_itag
     // (the sweep: tag 3FFFF:w in way w)
-    wire [ITAGB-1:0] twd = (st == S_INIT) ? {{(ITAGB-2){1'b1}}, 2'(w)} : tag_wdata;
+    wire [ITAGB-1:0] twd  = (st == S_INIT) ? {{(ITAGB-2){1'b1}}, 2'(w)} : tag_wdata;
+    wire [ITAGB-1:0] twdf = (st == S_INIT) ? {{(ITAGB-2){1'b1}}, 2'(w)} : tag_wdf;    // (distinct partial tags)
     tetrium_lutram #(.AW(ISETB), .DW(ITAGB), .NR(2)) u_tag (
         .clk(clk), .clr(rst), .we(tag_we[w]), .waddr(tag_waddr), .wdata(twd),
         .raddr({lk_a[IWB-1:LB], snp_line[IWB-1:LB]}),
@@ -202,18 +222,18 @@ module tetrium_fetch #(
     // per RAM (10-bit byte lanes) when the tag has 20 bits
     if (ITAGB == 20 && INW >= 2) begin : g_tp
       if (w % 2 == 1) begin : g_odd
-        wire [19:0] twd0 = (st == S_INIT) ? {18'h3FFFF, 2'(w - 1)} : tag_wdata;
+        wire [19:0] twd0 = (st == S_INIT) ? {18'h3FFFF, 2'(w - 1)} : tag_wdf;
         logic [39:0] tq;
         tetrium_bram_t2 #(.AW(ISETB)) u_tf (
             .clk(clk), .raddr(rd_addr[IWB-1:LB]), .rdata(tq),
-            .we(tag_we[w -: 2]), .waddr(tag_waddr), .wdata({twd, twd0}));
+            .we(tag_we[w -: 2]), .waddr(tag_waddr), .wdata({twdf, twd0}));
         assign tag_fq[w - 1] = tq[19:0];
         assign tag_fq[w]     = tq[39:20];
       end
     end else begin : g_t1
       tetrium_bram #(.AW(ISETB), .DW(ITAGB)) u_tf (
           .clk(clk), .re(1'b1), .raddr(rd_addr[IWB-1:LB]), .rdata(tag_fq[w]),
-          .we(tag_we[w]), .waddr(tag_waddr), .wdata(twd));
+          .we(tag_we[w]), .waddr(tag_waddr), .wdata(twdf));
     end
   end
   endgenerate
@@ -224,42 +244,34 @@ module tetrium_fetch #(
       r[w] = (tag_rd[w][p*ITAGB +: ITAGB] == a[31:IWB]);
     return r;
   endfunction
-  // per way and 8-byte sub-block valid bits [w*NSB + k], so a store clears only its
-  // sub-block: data next to code in the same line costs one invalidation, not one per
-  // store.  A sub-block is valid only in a valid line (fills set, invalidations clear
-  // all of a way's bits).  One RAM for all ways, written read-modify-write through a
-  // port at the write address.  Ports: fetch, store line (lk_a), write address.
-  localparam int SBW = INW * NSB;
-  logic [SBW-1:0]   sbv_f, sbv_e0, sbv_cur, sbv_wd;
-  logic             sbv_we;
-  logic [ISETB-1:0] sbv_wa;
-  tetrium_lutram #(.AW(ISETB), .DW(SBW), .NR(3)) u_sbv (
-      .clk(clk), .clr(rst), .we(sbv_we), .waddr(sbv_wa), .wdata(sbv_wd),
-      .raddr({sbv_wa, lk_a[IWB-1:LB], f_lin[IWB-1:LB]}),
-      .rdata({sbv_cur, sbv_e0, sbv_f}));
-  function automatic logic [SBB-1:0] sbi(input logic [31:3] a);
-    return (NSB > 1) ? SBB'(a[LB-1:3]) : '0;
-  endfunction
-  logic [INW-1:0] hvf, hw0, hw1;
-  // (the store's second block in the same line: the same tag and valid word)
-  wire            est_x = est_l1[31:LB] != est_l0[31:LB];   // the store's bytes span two lines
-  logic [INW-1:0] tmf;                            // fetch tag match (any sub-block)
-  wire  [INW-1:0] hvs = ihv(0, snp_line);         // external snoop (whole line)
+  // Valid bit per way.  (A store that hits a line writes its bytes into it: see "store updates".)  One RAM
+  // for all ways, written read-modify-write through a port at the write address.  Ports: fetch, store line
+  // (lk_a), write address.
+  logic [INW-1:0]   lv_f, lv_e, lv_cur, lv_wd;
+  logic             lv_we;
+  logic [ISETB-1:0] lv_wa;
+  tetrium_lutram #(.AW(ISETB), .DW(INW), .NR(3)) u_lv (
+      .clk(clk), .clr(rst), .we(lv_we), .waddr(lv_wa), .wdata(lv_wd),
+      .raddr({lv_wa, lk_a[IWB-1:LB], f_lin[IWB-1:LB]}),
+      .rdata({lv_cur, lv_e, lv_f}));
+  logic [INW-1:0] hvf, hw0;
+  wire            est_x = est_nb && (&est_l0[LB-1:3]);      // the store's bytes span two lines
+  logic [INW-1:0] tpf;                            // fetch partial tag match (one-hot or none: the data way)
+  logic  [INW-1:0] hvs;
+  always_comb hvs = ihv(0, snp_line);         // external snoop (whole line)
   always_comb begin
     logic [INW-1:0] t0, t1;
     for (int w = 0; w < INW; w++) begin
-      t0[w] = (tag_fq[w] == f_phy[31:IWB]);
+      tpf[w] = (tag_fq[w][PTB-1:0] == fq_pt);
+      t0[w]  = tpf[w] && (tag_fq[w][ITAGB-1:PTB] == f_phy[31:IWB+PTB]);
     end
-    tmf = t0;
     t1 = ihv(1, lk_a[31:4]);
     for (int w = 0; w < INW; w++) begin
-      hvf[w] = t0[w] && sbv_f[w*NSB + sbi(f_lin[31:3])];
-      hw0[w] = t1[w] && sbv_e0[w*NSB + sbi(lk_a)];
-      hw1[w] = t1[w] && sbv_e0[w*NSB + sbi(est_l1)] && !est_x;
+      hvf[w] = t0[w] && lv_f[w];
+      hw0[w] = t1[w] && lv_e[w];
     end
   end
-  logic [INW-1:0] vf;                             // valid ways of f_lin's set
-  always_comb for (int w = 0; w < INW; w++) vf[w] = |sbv_f[w*NSB +: NSB];
+  wire  [INW-1:0] vf = lv_f;                      // valid ways of f_lin's set
 
   // ---------------------------------------------------------------- data
   logic [31:0] f_lin_next;
@@ -272,62 +284,93 @@ module tetrium_fetch #(
   logic [4*PDW-1:0] bpd_lo, bpd_hi;
   // Fill beats are predecoded (PDW bits per byte, see tetrium_pdec.svh) in a register
   // stage and written one cycle later; the line is re-read only in S_RETRY.
-  logic        pd_we_lo, pd_we_hi;
   logic [IROWB-1:0] pd_wa;
-  logic [1:0]  fill_way, pd_way;
+  logic [1:0]  fill_way;
   logic        fill_way0;                 // first fill cycle: choose the victim
+  logic [1:0]  ivict;
+  wire  [1:0]  vway = fill_way0 ? ivict : fill_way;
+  logic [7:0]     pd_we;                  // byte enables
+  logic [INW-1:0] pd_wv;                  // ways written
   logic [31:0] pd_dl, pd_dh;
   logic [4*PDW-1:0] pd_pl, pd_ph;
+  // Store updates: a store accepted from W that hit a line writes its bytes into it, as the i486's
+  // cache does (the refetch smc_hit asks for reads the new code; a line invalidated instead was read
+  // from memory again, 81 % of Doom's fills).  Its data take the fill beats' way: predecode ROMs, then
+  // one write per word.  W is held and fetch stopped until it is done.  Not for a way being replaced.
+  logic           u_v;                    // an update is pending
+  logic           u_two, u_s2;            //   it has a second word; which is the one written now
+  logic [31:0]    u_d;
+  logic [3:0]     u_b0, u_b1;
+  logic [INW-1:0] u_w0, u_w1;
+  logic [IWB-1:2] u_a0, u_a1;
+  logic           pd_upd;                 // the write stage holds an update
+  wire            u_fb  = (st == S_FILL) && fill_we;                    // (a fill beat goes first)
+  wire            u_go  = u_v && !u_fb;
+  wire            u_end = u_go && (u_s2 || !u_two);
+  wire [63:0]     pd_in = u_fb ? fill_data : {u_d, u_d};
+  wire [IWB-1:2]  u_as  = u_s2 ? u_a1 : u_a0;
+  wire [3:0]      u_bs  = u_s2 ? u_b1 : u_b0;
+  wire            f_rep = (st == S_FILL) || (st == S_FILLTAG) || (st == S_RETRY);   // fill_line replaces way vway
   always_ff @(posedge clk) begin
-    pd_we_lo <= !rst && (st == S_FILL) && fill_we && fill_hm[0];
-    pd_we_hi <= !rst && (st == S_FILL) && fill_we && fill_hm[1];
-    pd_wa    <= {fill_line[IWB-1:LB], fill_row[LB-4:0]};
-    pd_way   <= fill_way;
-    pd_dl    <= fill_data[31:0];
+    pd_wv  <= rst ? '0 : u_fb ? (INW'(1) << fill_way) :
+              u_v ? ((u_s2 ? u_w1 : u_w0) & ~((f_rep && u_as[IWB-1:LB] == fill_line[IWB-1:LB]) ? (INW'(1) << vway) : '0)) : '0;
+    pd_we  <= u_fb ? {{4{fill_hm[1]}}, {4{fill_hm[0]}}} : u_as[2] ? {u_bs, 4'h0} : {4'h0, u_bs};
+    pd_wa  <= u_fb ? {fill_line[IWB-1:LB], fill_row[LB-4:0]} : u_as[IWB-1:3];
+    pd_dl  <= pd_in[31:0];
+    pd_upd <= !rst && u_go;
   end
   // full-row fills (64-bit or wider bus): a second set of predecoders for the
   // high word; otherwise both halves come from the same 32-bit word
   generate
   if (FILL64) begin : g_pd64
-    always_ff @(posedge clk) begin
-      pd_dh <= fill_data[63:32];
-    end
+    always_ff @(posedge clk) pd_dh <= pd_in[63:32];
     for (h = 0; h < 2; h = h + 1) begin : g_pdh
-      tetrium_pdrom u_pdr (.clk, .a0(fill_data[32 + h*16 +: 8]), .a1(fill_data[40 + h*16 +: 8]),
+      tetrium_pdrom u_pdr (.clk, .a0(pd_in[32 + h*16 +: 8]), .a1(pd_in[40 + h*16 +: 8]),
           .q0(pd_ph[2*h*PDW +: PDW]), .q1(pd_ph[(2*h+1)*PDW +: PDW]));
     end
   end else begin : g_pd32
     assign pd_dh = pd_dl;
     assign pd_ph = pd_pl;
   end
-  endgenerate
-  // (the predecode of a fill byte: ROM lookups, registered with the stage)
-  generate
   for (h = 0; h < 2; h = h + 1) begin : g_pdl
-    tetrium_pdrom u_pdr (.clk, .a0(fill_data[h*16 +: 8]), .a1(fill_data[h*16 + 8 +: 8]),
+    tetrium_pdrom u_pdr (.clk, .a0(pd_in[h*16 +: 8]), .a1(pd_in[h*16 + 8 +: 8]),
         .q0(pd_pl[2*h*PDW +: PDW]), .q1(pd_pl[(2*h+1)*PDW +: PDW]));
   end
   endgenerate
   localparam int IDW = 4*PDW + 32;
   logic [IDW-1:0] dlo [INW], dhi [INW];
   generate
+  // one 512 x 20 M10K per code byte {predecode, byte}: byte writes without byte enables
   for (w = 0; w < INW; w = w + 1) begin : g_idata
-    tetrium_bram #(.AW(IROWB), .DW(IDW)) u_dlo (
-        .clk(clk), .re(1'b1), .raddr(rd_addr[IWB-1:3]), .rdata(dlo[w]),
-        .we(pd_we_lo && pd_way == 2'(w)), .waddr(pd_wa), .wdata({pd_pl, pd_dl}));
-    tetrium_bram #(.AW(IROWB), .DW(IDW)) u_dhi (
-        .clk(clk), .re(1'b1), .raddr(rd_addr[IWB-1:3]), .rdata(dhi[w]),
-        .we(pd_we_hi && pd_way == 2'(w)), .waddr(pd_wa), .wdata({pd_ph, pd_dh}));
+    for (h = 0; h < 4; h = h + 1) begin : g_b
+      logic [PDW+7:0] ql, qh;
+      tetrium_bram #(.AW(IROWB), .DW(PDW + 8)) u_dl (
+          .clk(clk), .re(1'b1), .raddr(rd_addr[IWB-1:3]), .rdata(ql),
+          .we(pd_we[h] && pd_wv[w]), .waddr(pd_wa), .wdata({pd_pl[h*PDW +: PDW], pd_dl[8*h +: 8]}));
+      tetrium_bram #(.AW(IROWB), .DW(PDW + 8)) u_dh (
+          .clk(clk), .re(1'b1), .raddr(rd_addr[IWB-1:3]), .rdata(qh),
+          .we(pd_we[4 + h] && pd_wv[w]), .waddr(pd_wa), .wdata({pd_ph[h*PDW +: PDW], pd_dh[8*h +: 8]}));
+      assign {dlo[w][32 + PDW*h +: PDW], dlo[w][8*h +: 8]} = ql;
+      assign {dhi[w][32 + PDW*h +: PDW], dhi[w][8*h +: 8]} = qh;
+    end
   end
   endgenerate
   // hit way select: binary-encoded way, plain mux (1 LUT per bit for 4 ways),
-  // from the tag match alone (a line is never held in two ways; the sub-block
-  // valid bits only gate the hit), so the data select and the hit diverge early
+  // from the partial tag match alone (distinct in a set; the rest of the tag and the
+  // valid bit only gate the hit), so the data select and the hit diverge early
   logic [1:0] fway;
   always_comb begin
     fway = '0;
-    for (int w = 0; w < INW; w++) if (tmf[w]) fway = fway | 2'(w);
+    for (int w = 0; w < INW; w++) if (tpf[w]) fway = fway | 2'(w);
   end
+`ifdef SIM
+  always_ff @(posedge clk)
+    if (!rst && dv && st == S_RUN) begin
+      if (!$onehot0(tpf)) $fatal(1, "fetch: two ways of a set share a partial tag (%08x: %b)", f_lin, tpf);
+      for (int w = 0; w < INW; w++)
+        if (hvf[w] && fway != 2'(w)) $fatal(1, "fetch: partial tag way differs from the hit way (%08x)", f_lin);
+    end
+`endif
   assign {bpd_lo, bram_lo} = dlo[fway];
   assign {bpd_hi, bram_hi} = dhi[fway];
 
@@ -372,7 +415,7 @@ module tetrium_fetch #(
 `ifdef NOPRED
       w_hit[w] = 1'b0;
 `else
-      w_hit[w] = dv && w_vt[w] && (w_end[w] >= f_lin[2:0]) && !f_nopred;
+      w_hit[w] = dv && w_vt[w] && (w_end[w] >= f_lin[2:0]);
 `endif
     end
 
@@ -416,9 +459,7 @@ module tetrium_fetch #(
   logic [3:0]    gctr;                    // {way 1, way 0}
   logic [3:0]    bwp;
   logic [2*RW-1:0] ring_rd;
-  // redirect source (registered selects): 0 E / other, 1 A, 2 D
-  wire [1:0]    rsx    = (redir_src == 2'd3) ? 2'd0 : redir_src;
-  wire [3:0]    rr_id  = (rsx == 2'd1) ? rid_a : (rsx == 2'd2) ? rid_d : rid_e;
+  wire [3:0]    rr_id  = redir_a ? rid_a : rid_e;
   logic [3:0]    t_bid;
   function automatic logic [GK-1:0] fold(input logic [GH-1:0] h);
     logic [GK-1:0] r;
@@ -445,7 +486,7 @@ module tetrium_fetch #(
     w1 = r[GHW+GK +: 4];
     w0 = r[GHW+GK+4 +: 4];
     fe = (w0[3] && (!w1[3] || w0[2:0] <= w1[2:0])) ? w0[2:0] : w1[2:0];
-    e  = (rsx == 2'd1) ? rlin_a : rlin_e;
+    e  = redir_a ? rlin_a : rlin_e;
     rr_gh  = r[GHW-1:0];
     // the block's history bit: the branch's direction if it is the block's
     // first known branch, else 0 (the first branch was not taken)
@@ -464,7 +505,7 @@ module tetrium_fetch #(
     else if (ce_push) crsp <= crsp + 1'b1;
     else if (ce_pop)  crsp <= crsp - 1'b1;
   end
-  wire          rs_e   = (rsx == 2'd0);
+  wire          rs_e   = !redir_a;
   // (an E redirect restores from the committed stack: snapshots of A / D only)
   wire [RSB-1:0] rr_rsp = rs_e ? crsp : rs_rsp;
   // Both stacks in LUT RAM.  An E redirect does not copy the committed stack into the
@@ -473,14 +514,16 @@ module tetrium_fetch #(
   // pushes after the redirect write entries the speculative stack has already pushed.)
   wire [RSB-1:0] crsp_m1 = crsp - 1'b1;
   wire [RSB-1:0] rsp_m1  = rsp - 1'b1;
-  logic [31:0]  cr_top, cr_dn, cr_ov, sp_rd;
+  // One read port of the committed stack: an E redirect reads its top, or the entry below for
+  // the redirecting RET's pop; otherwise the entry a speculative pop exposes.
+  logic [31:0]  cr_rd, sp_rd;
+  wire  [RSB-1:0] cr_a = redir_v ? ((redir_rpop && !redir_rpush) ? crsp_m1 : crsp) : rsp_m1;
   logic [RSD-1:0] ovl;
-  tetrium_lutram #(.AW(RSB), .DW(32), .NR(3)) u_cras (
-      .clk, .clr(rst), .we(ce_push), .waddr(crsp + 1'b1), .wdata(ce_rip),
-      .raddr({rsp_m1, crsp_m1, crsp}), .rdata({cr_ov, cr_dn, cr_top}));
-  wire [31:0]   rr_top = rs_e ? cr_top : rs_top;
+  tetrium_lutram #(.AW(RSB), .DW(32), .NR(1)) u_cras (
+      .clk, .clr(rst), .we(ce_push), .waddr(crsp + 1'b1), .wdata(ce_rip), .raddr(cr_a), .rdata(cr_rd));
   // history seen by the lookup issued this cycle (leaving out the predecessor's bit)
   logic [GHW-2:0] hview;
+  logic        tk;
   always_comb begin
     if (redir_v)                       hview = rr_gh[GHW-2:0];    // predecessor = redirecting block
     else if (tk || (!dv && lsh))       hview = ghist[GHW-1:1];    // predecessor already shifted in
@@ -502,6 +545,7 @@ module tetrium_fetch #(
   logic          rg_we;
   logic [3:0]    rg_wa;
   logic [RW-1:0] rg_wd;
+  logic [7:0]  tch_q;
   always_ff @(posedge clk) begin
     rg_we <= q_push && !rst;
     rg_wa <= bwp;
@@ -511,14 +555,6 @@ module tetrium_fetch #(
       .clk(clk), .clr(rst), .we(rg_we), .waddr(rg_wa), .wdata(rg_wd),
       .raddr({rr_id, t_bid}), .rdata(ring_rd));
   assign q_bid = bwp;
-  // code segment selector of each pushed block (real mode / V86 base >> 4): a decode
-  // redirect refetches in its instruction's own code segment (a far prediction may have
-  // changed f_cs since)
-  logic [15:0] csr_rd;
-  tetrium_lutram #(.AW(4), .DW(16), .NR(1)) u_csring (
-      .clk(clk), .clr(1'b0), .we(q_push), .waddr(bwp), .wdata(f_cs[19:4]),
-      .raddr(csr_bid), .rdata(csr_rd));
-  assign csr_sel = csr_rd;
 
   // ---------------------------------------------------------------- indirect target cache
   // 256 entries {tag = lin[14:11], target}, direct-mapped, index = block address ^ folded
@@ -529,7 +565,6 @@ module tetrium_fetch #(
   // a jump was mispredicted: jumps with a stable target stay out of it (no extra bubble).
   logic [7:0]  tp1, tp2;                  // folded last / previous indirect target
   wire  [7:0]  tch   = tp1 ^ {tp2[3:0], tp2[7:4]};
-  logic [7:0]  tch_q;
   wire  [7:0]  tc_ra = rd_addr[10:3] ^ {1'b0, ih_rd} ^ tch;
   always_ff @(posedge clk) tch_q <= tch;
   wire  [7:0]  rt_tch = rt[RW-1 -: 8];
@@ -560,7 +595,7 @@ module tetrium_fetch #(
   always_ff @(posedge clk) begin
     if (q_push) $display("F push lin=%05x ip=%04x hit=%b pt=%0d end=%0d kind=%0d tgt=%04x bid=%0d ctr=%h",
                          f_lin, f_bip, w_hit, pred_taken, be_end, be_kind, tgt_ip, bwp, gctr);
-    if (redir_v) $display("F redir csb:ip=%08x:%08x src=%0d br=%0d tk=%0d nopred=%0d", redir_csb, redir_ip, redir_src, redir_br, redir_tk, redir_nopred);
+    if (redir_v) $display("F redir csb:ip=%08x:%08x a=%0d br=%0d tk=%0d", redir_csb, redir_ip, redir_a, redir_br, redir_tk);
     if (t_we) $display("F train lin=%05x tk=%0d inval=%0d kind=%0d tgt=%04x way=%b", t_lin, t_taken, t_inval, t_kind, t_tgt, t_way);
   end
 `endif
@@ -605,19 +640,18 @@ module tetrium_fetch #(
     end
   end
 
-  logic [2:0] wq_n;                        // queued store invalidations (snoop section)
-  logic       sh0_v, sh1_v;
   // ---------------------------------------------------------------- next PC
   wire        hit   = dv && |hvf && lp_ok;
-  // (no pushes while store invalidations are queued: those lines may be stale)
-  wire        run   = (st == S_RUN) && f_valid && !redir_v && !stop && (wq_n == 3'd0) && !sh0_v && !sh1_v;
-  logic        tk;          // bubble cycle: read the predicted target
+  // (no pushes while a store's update is on its way into the line)
+  wire        run   = (st == S_RUN) && f_valid && !redir_v && !stop && !u_v && !pd_upd;
+  // bubble cycle: read the predicted target
   logic [31:0] tk_lin;
   logic [31:0] tk_ip;
   assign      q_push = run && hit && !q_full && !tk;
   // (no wrap at 64 KB: bytes beyond the code segment limit fault in A)
   wire [31:0] blk_ip = f_bip;
-  wire [31:0] seq_lin = a20({f_lin[31:3], 3'b000} + 32'd8);
+  logic [31:0] seq_lin;
+  always_comb seq_lin = a20({f_lin[31:3], 3'b000} + 32'd8);
   wire [31:0] seq_ip  = blk_ip + 32'd8;
 
   // ---------------------------------------------------------------- return address stack
@@ -638,7 +672,7 @@ module tetrium_fetch #(
   logic        tk_fcs;                 // a far prediction: tk_ip = {selector, offset}
   wire  [31:0] tk_base  = tk_fcs ? {12'h0, tk_ip[31:16], 4'h0} : f_cs;
   wire  [31:0] tk_off   = tk_fcs ? {16'h0, tk_ip[15:0]} : tk_ip;
-  assign       tk_lin   = a20(tk_base + tk_off);
+  always_comb       tk_lin   = a20(tk_base + tk_off);
   // The array write is registered (one cycle late, off the hit -> q_push path).
   // A pop never reads the slot still pending: that slot is the new top, whose
   // value is in ras_top, and a pop reads the one below it.
@@ -649,7 +683,6 @@ module tetrium_fetch #(
   // uop's block (snapshot), then that uop's own CALL / RET is applied.  Only an E
   // redirect pops (A redirects push, D redirects neither: tetrium_core), so the entry
   // below the restored top comes from the committed stack alone.
-  wire  [31:0] rb_dnv = cr_dn;
 `ifdef SIM
   always_ff @(posedge clk)
     if (!rst && redir_v && redir_rpop && !redir_rpush && !rs_e) $error("return stack pop on an A / D redirect");
@@ -658,15 +691,13 @@ module tetrium_fetch #(
   // by the registered redirect / override state only); just rw_v, rsp and
   // ras_top depend on the late push decision (BTB hit -> way -> call / ret).
   wire  [RSB-1:0] base_sp = redir_v ? rr_rsp : rsp;           // stack before this cycle's op
+  logic [31:0] pq_d;
   wire  [31:0] push_d  = redir_v ? redir_rip : pq_d;
-  wire  [31:0] pop_v   = redir_v ? rb_dnv : ovl[rsp_m1] ? cr_ov : sp_rd;
-  wire  [31:0] keep_t  = redir_v ? rr_top : ras_top;
   // A predicted CALL / RET (always a taken block, so the next cycle is the
   // bubble) is applied one cycle later: the next block that can read the stack
   // is pushed two cycles after it.  A redirect / override in the bubble cycle
   // replaces it.
   logic        pq_push, pq_pop;
-  logic [31:0] pq_d;
   always_ff @(posedge clk) begin
     pq_push <= !rst && !redir_v && q_push && p_call;
     pq_pop  <= !rst && !redir_v && q_push && p_ret;
@@ -686,14 +717,15 @@ module tetrium_fetch #(
       rsp <= '0; ras_top <= '0;
     end else begin
       rsp     <= do_push ? base_sp + 1'b1 : do_pop ? base_sp - 1'b1 : base_sp;
-      ras_top <= do_push ? push_d : do_pop ? pop_v : keep_t;
+      ras_top <= do_push ? push_d : redir_v ? (rs_e ? cr_rd : rs_top) : do_pop ? (ovl[rsp_m1] ? cr_rd : sp_rd) : ras_top;
     end
     if (rst || (redir_v && rs_e)) ovl <= '1;
     else if (rw_v) ovl[rw_a] <= 1'b0;
   end
   tetrium_lutram #(.AW(RSB), .DW(32), .NR(1)) u_ras (
       .clk, .clr(rst), .we(rw_v), .waddr(rw_a), .wdata(rw_d), .raddr(rsp_m1), .rdata(sp_rd));
-  wire [31:0] redir_lin = a20(redir_csb + redir_ip);
+  logic [31:0] redir_lin;
+  always_comb redir_lin = a20(redir_csb + redir_ip);
   // block IP of a redirect / predicted target: one subtractor, its inputs selected by the
   // registered redirect (the 2:1 select fits the adder's input LUTs)
   wire [31:0] bip_rt = (redir_v ? redir_ip : tk_off) - {29'd0, redir_v ? redir_lin[2:0] : tk_lin[2:0]};
@@ -730,12 +762,13 @@ module tetrium_fetch #(
   logic             nc_inv;                // its invalidation is pending (tag port)
   logic [ISETB-1:0] nc_iset;
   logic [1:0]       nc_iway;
-  wire              nc_wr = nc_inv && (st != S_INIT) && !inv_pend && (wq_n == 3'd0);
+  logic           inv_pend;
+  wire              nc_wr = nc_inv && (st != S_INIT) && !inv_pend;
   always_ff @(posedge clk) begin
     if (rst) begin nc_v <= 1'b0; nc_inv <= 1'b0; end
     else begin
       if (nc_wr) nc_inv <= 1'b0;
-      if (st == S_FILLTAG && fill_nc && !nc_inv && !inv_pend && wq_n == 3'd0 && !sh0_v && !sh1_v) begin
+      if (st == S_FILLTAG && fill_nc && !nc_inv && !inv_pend) begin
         nc_v <= 1'b1; nc_set <= fill_line[IWB-1:LB]; nc_way <= fill_way;
       // (a pushed block hit: its line is the one in set f_lin, way fway)
       end else if (nc_v && ((q_push && (f_lin[IWB-1:LB] != nc_set || fway != nc_way)) || redir_v || st == S_FILL)) begin
@@ -749,7 +782,6 @@ module tetrium_fetch #(
   // A store that hits a valid line is self-modifying code: smc_hit makes E
   // refetch after its instruction boundary, so instructions fetched before the
   // store are not executed; fills wait for the store buffer.
-  logic           inv_pend;
   logic [INW-1:0] inv_wv;
   logic [ISETB-1:0] inv_idx;
   logic [ITAGB-1:0] fill_tag;
@@ -757,46 +789,68 @@ module tetrium_fetch #(
   // address registers, same enable), and used when W hands it to the buffer
   // A store whose bytes span two lines (eh_x) holds W for one cycle, in which the port looks up
   // its second line (no store moves into W meanwhile, the one in E repeats its lookup)
+  // (eh1: the second line's hits, none for a store within one line)
   logic [INW-1:0] eh0_q, eh1_q;
   logic           eh_x;
   wire            lk_w = eh_x && w_occ;
+  wire [31:3]     wsn_l1 = w_lin4;         // (its second block: only used with wsn_nb)
   assign lk_a = lk_w ? wsn_l1 : est_l0;
   always_ff @(posedge clk)
     if (rst) eh_x <= 1'b0;
-    else if (!hold_w) begin eh0_q <= hw0; eh1_q <= hw1; eh_x <= est_v && est_x; end
+    else if (!hold_w) begin eh0_q <= hw0; eh1_q <= '0; eh_x <= est_v && est_x; end
     else if (lk_w) begin eh1_q <= hw0; eh_x <= 1'b0; end
   wire  ws_h0 = wsn_v && |eh0_q;
-  wire  ws_h1 = wsn_v && (wsn_l1 != wsn_l0) && |eh1_q;
-  // a fill must not become valid if a store to its line is in E or W (the
-  // store may not have reached memory before the fill read it)
-  function automatic logic sl(input logic [31:3] a, input logic [31:4] b);
+  wire  ws_h1 = wsn_v && |eh1_q;
+  // The ways to update: the same hits, less a way whose line was replaced since the lookup (a store
+  // can wait in W while a fill ends; the refetch is still asked for).  A lookup in the tag write's
+  // cycle sees the old tag: the store is in W in the next cycle, S_RETRY.
+  logic [INW-1:0] uh0_q, uh1_q, uh0_n, uh1_n;
+  wire            u_rep = (st == S_FILLTAG) || (st == S_RETRY);
+  always_comb begin
+    uh0_n = uh0_q; uh1_n = uh1_q;
+    if (u_rep && wsn_l0[IWB-1:LB] == fill_line[IWB-1:LB]) uh0_n[fill_way] = 1'b0;
+    if (u_rep && wsn_l1[IWB-1:LB] == fill_line[IWB-1:LB]) uh1_n[fill_way] = 1'b0;
+  end
+  wire            w_x = wsn_nb && (&wsn_l0[LB-1:3]);
+  always_ff @(posedge clk) begin
+    if (!hold_w) begin uh0_q <= hw0; uh1_q <= '0; end
+    else begin uh0_q <= uh0_n; uh1_q <= lk_w ? hw0 : uh1_n; end
+    if (rst) u_v <= 1'b0;
+    else if (u_v) begin
+      if (u_go) u_s2 <= 1'b1;
+      if (u_end) u_v <= 1'b0;
+    end else if (ws_h0 || ws_h1) begin
+      u_v <= 1'b1; u_s2 <= 1'b0;
+    end
+    if (!u_v) begin
+      u_d  <= w_d; u_b0 <= w_be0; u_b1 <= w_be1; u_two <= w_be1 != 4'h0;
+      u_a0 <= {wsn_l0[IWB-1:3], w_a2}; u_a1 <= {w_lin4[IWB-1:3], !w_a2};
+      u_w0 <= uh0_n; u_w1 <= w_x ? uh1_n : uh0_n;
+    end
+  end
+  // A line must not become valid if a store to it passed W during its fill (the store may not have
+  // reached memory before the fill read it): pois.  (A line that is present never misses, so none of
+  // its blocks are in the pipeline while it is filled.)
+  // Only W is checked (registers; the store in E was a worst path): a store in E in the cycle
+  // the tag is written (S_FILLTAG) looks the I-cache up before the line is valid, and is in W
+  // in the next cycle, S_RETRY, where the valid bit is written once more with that store
+  // checked.  (A store that is still in E then finds the line valid.)
+  // An external snoop of the line during the fill poisons it too.  One in S_FILLTAG shows in S_RETRY.
+  function automatic logic sl(input logic [31:4] a, input logic [31:4] b);
     return a[31:LB] == b[31:LB];
   endfunction
-  wire  fill_hit_st = (est_vp && (sl(est_l0, fill_line) || sl(est_l1, fill_line))) ||
-                      (wsn_v && (sl(wsn_l0, fill_line) || sl(wsn_l1, fill_line)));
+  logic pois;
+  wire  w_fl0 = w_occ && sl(wsn_l0[31:4], fill_line);
+  wire  w_fl1 = w_occ && w_two && sl(w_lin4[31:4], fill_line);
+  wire  pois_n = pois || w_fl0 || w_fl1;
   wire  fill_hit_sn = snp_v && (snp_line[31:LB] == fill_line[31:LB]);
-  // pending store invalidations {set, ways, sub-block}: W is held while any is
-  // pending, so at most the two of one store are queued
-  logic [ISETB-1:0] wq [2];
-  logic [INW-1:0]   wqv [2];
-  logic [SBB-1:0]   wqs [2];
-  wire        wq_pop = (wq_n != 3'd0) && !(st == S_INIT) && !inv_pend;
-  // hits are registered first (sh_*) and queued in the next cycle
-  logic [ISETB-1:0] sh0_i, sh1_i;
-  logic [INW-1:0]   sh0_w, sh1_w;
-  logic [SBB-1:0]   sh0_s, sh1_s;
   assign smc_hit  = ws_h0 || ws_h1;
   // (blocks of that line fetched along a predicted path before the snoop may already
   // be in the pipeline: E refetches at the next instruction boundary, as for a store.
   // A real 486 fetches past a jump only once it executes, so DMA'd code is always seen)
   // (the snoop port has no validity: a match of an invalid line is no hit)
-  always_comb begin
-    logic [SBW-1:0] m;
-    m = '0;
-    for (int w = 0; w < INW; w++) if (inv_wv[w]) m[w*NSB +: NSB] = '1;
-    snp_hit = inv_pend && ((st == S_INIT) || |(sbv_cur & m));
-  end
-  // smc_hold = (wq_n != 0) || sh0_v || sh1_v, registered from their next values (W hold path)
+  assign snp_hit = inv_pend && ((st == S_INIT) || |(lv_cur & inv_wv));
+  // smc_hold = u_v || eh_x, the first registered from its next value (W hold path)
   logic smc_hold_q;
   assign smc_hold = smc_hold_q || eh_x;
 `ifdef SIM
@@ -812,76 +866,89 @@ module tetrium_fetch #(
     if (rst) begin
       inv_pend <= 1'b0;
       inv_idx  <= '0;
-      wq_n     <= '0;
-      sh0_v    <= 1'b0;
-      sh1_v    <= 1'b0;
       smc_hold_q <= 1'b0;
     end else begin
-      logic [ISETB-1:0] q [2];
-      logic [INW-1:0]   qv [2];
-      logic [SBB-1:0]   qs [2];
-      logic [2:0] n;
       inv_pend <= snp_v && |hvs;
       inv_wv   <= hvs;
       inv_idx  <= snp_line[IWB-1:LB];
-      for (int i = 0; i < 2; i++) begin q[i] = wq[i]; qv[i] = wqv[i]; qs[i] = wqs[i]; end
-      n = wq_n;
-      if (wq_pop) begin   // (written this cycle)
-        q[0] = q[1]; qv[0] = qv[1]; qs[0] = qs[1];
-        n = n - 3'd1;
-      end
-      if (sh0_v) begin q[n[0]] = sh0_i; qv[n[0]] = sh0_w; qs[n[0]] = sh0_s; n = n + 3'd1; end
-      if (sh1_v) begin q[n[0]] = sh1_i; qv[n[0]] = sh1_w; qs[n[0]] = sh1_s; n = n + 3'd1; end
-      sh0_v <= ws_h0; sh0_i <= wsn_l0[IWB-1:LB]; sh0_w <= eh0_q; sh0_s <= sbi(wsn_l0);
-      sh1_v <= ws_h1; sh1_i <= wsn_l1[IWB-1:LB]; sh1_w <= eh1_q; sh1_s <= sbi(wsn_l1);
-      for (int i = 0; i < 2; i++) begin wq[i] <= q[i]; wqv[i] <= qv[i]; wqs[i] <= qs[i]; end
-      wq_n <= n;
-      smc_hold_q <= (n != 3'd0) || ws_h0 || ws_h1;
+      smc_hold_q <= u_v ? !u_end : (ws_h0 || ws_h1);
     end
   end
 
-  // sub-block valid write: sbv_cur with the bits of mask {ways sb_w} x {sub-blocks sb_s} set to sb_set
+`ifdef SIM
+  // a store that passed W without an I-cache hit leaves no valid copy of its blocks behind
+  // (fills that overlap it: pois)
+  logic [ITAGB-1:0] ck_tag [1 << ISETB][INW];
+  logic [INW-1:0]   ck_lv [1 << ISETB];
+  // the content every line must have: fill beats and the stores accepted while it was valid, against
+  // each block (and its predecode) fetched
+  logic [63:0]      ck_d [INW][1 << IROWB];
+  wire              ck_rep = (st == S_FILL) || (st == S_FILLTAG);
+  always_ff @(posedge clk) if (!rst) begin
+    for (int w = 0; w < INW; w++) begin
+      if (wsn_v) for (int k = 0; k < 4; k++) begin
+        if (w_be0[k] && ck_lv[wsn_l0[IWB-1:LB]][w] && ck_tag[wsn_l0[IWB-1:LB]][w] == wsn_l0[31:IWB] &&
+            !(ck_rep && wsn_l0[IWB-1:LB] == fill_line[IWB-1:LB] && 2'(w) == vway))
+          ck_d[w][wsn_l0[IWB-1:3]][32*w_a2 + 8*k +: 8] <= w_d[8*k +: 8];
+        if (w_be1[k] && ck_lv[w_lin4[IWB-1:LB]][w] && ck_tag[w_lin4[IWB-1:LB]][w] == w_lin4[31:IWB] &&
+            !(ck_rep && w_lin4[IWB-1:LB] == fill_line[IWB-1:LB] && 2'(w) == vway))
+          ck_d[w][w_lin4[IWB-1:3]][32*(!w_a2) + 8*k +: 8] <= w_d[8*k +: 8];
+      end
+    end
+    if (st == S_FILL && fill_we) for (int k = 0; k < 2; k++)
+      if (fill_hm[k]) ck_d[fill_way][{fill_line[IWB-1:LB], fill_row[LB-4:0]}][32*k +: 32] <= fill_data[32*k +: 32];
+    if (q_push) begin
+      if (q_data != ck_d[fway][f_lin[IWB-1:3]]) $fatal(1, "fetch: wrong I-cache data (%08x: %016x, expected %016x)", f_lin, q_data, ck_d[fway][f_lin[IWB-1:3]]);
+      for (int k = 0; k < 8; k++) if (q_pd[PDW*k +: PDW] != pdec(q_data[8*k +: 8])) $fatal(1, "fetch: wrong predecode (%08x byte %0d)", f_lin, k);
+    end
+    if (u_v && wsn_v) $fatal(1, "fetch: a store accepted during an update");
+  end
+  logic             ck_v, ck_p;
+  logic [31:3]      ck_l0, ck_l1;
+  logic [INW-1:0]   ck_h0, ck_h1;
+  always_ff @(posedge clk) begin
+    for (int w = 0; w < INW; w++)
+      if (tag_we[w]) ck_tag[tag_waddr][w] <= (st == S_INIT) ? {{(ITAGB-2){1'b1}}, 2'(w)} : tag_wdata;
+    if (lv_we) ck_lv[lv_wa] <= lv_wd;
+    ck_v <= !rst && wsn_v; ck_l0 <= wsn_l0; ck_l1 <= wsn_nb ? wsn_l1 : wsn_l0; ck_h0 <= eh0_q; ck_h1 <= w_x ? eh1_q : eh0_q;
+    ck_p <= !rst && st == S_RETRY;
+    if (!rst && ck_v && st != S_RETRY && st != S_INIT)
+      for (int w = 0; w < INW; w++) begin
+        if (ck_tag[ck_l0[IWB-1:LB]][w] == ck_l0[31:IWB] && ck_lv[ck_l0[IWB-1:LB]][w] && !ck_h0[w])
+          $fatal(1, "fetch: a stored block is valid in the I-cache (%08x)", {ck_l0, 3'b000});
+        if (ck_l1 != ck_l0 && ck_tag[ck_l1[IWB-1:LB]][w] == ck_l1[31:IWB] &&
+            ck_lv[ck_l1[IWB-1:LB]][w] && !ck_h1[w])
+          $fatal(1, "fetch: a stored block is valid in the I-cache (%08x, second)", {ck_l1, 3'b000});
+      end
+    // (a snoop in the last S_RETRY cycle: its invalidation comes now)
+    if (!rst && ck_p && st == S_RUN && !inv_pend && pois && ck_lv[fill_line[IWB-1:LB]][fill_way])
+      $fatal(1, "fetch: a poisoned fill is valid (%08x)", {fill_line, 4'h0});
+  end
+`endif
+
+  // valid bit write: a sweep, an external snoop, a PCD line left by fetch, a fill (valid unless poisoned)
   always_comb begin
-    logic [INW-1:0] sb_w;
-    logic [NSB-1:0] sb_s;
-    logic           sb_set;
     tag_we    = '0;
     tag_waddr = fill_line[IWB-1:LB];
     tag_wdata = fill_tag;
-    tag_wv    = !(poisoned || fill_hit_st || fill_hit_sn);
-    sbv_we    = 1'b0;
-    sbv_wa    = wq[0];
-    sb_w      = '0;
-    sb_s      = '1;
-    sb_set    = 1'b0;
+    lv_we     = 1'b1;
+    lv_wa     = fill_line[IWB-1:LB];
+    lv_wd     = lv_cur;
     if (st == S_INIT) begin
       tag_we    = '1;
       tag_waddr = init_cnt;
-      sbv_we    = 1'b1;
-      sbv_wa    = init_cnt;
-      sb_w      = '1;
+      lv_wa     = init_cnt;
+      lv_wd     = '0;
     end else if (inv_pend) begin
-      sbv_we    = 1'b1;
-      sbv_wa    = inv_idx;
-      sb_w      = inv_wv;
-    end else if (wq_n != 3'd0) begin
-      sbv_we    = 1'b1;                            // store: drop just its 8-byte block
-      sb_w      = wqv[0];
-      sb_s      = NSB'(1) << wqs[0];
+      lv_wa     = inv_idx;
+      lv_wd     = lv_cur & ~inv_wv;
     end else if (nc_inv) begin
-      sbv_we    = 1'b1;                            // a PCD line left by fetch: invalid
-      sbv_wa    = nc_iset;
-      sb_w      = INW'(1) << nc_iway;
-    end else if (st == S_FILLTAG) begin
-      tag_we[fill_way]  = 1'b1;
-      sbv_we    = 1'b1;
-      sbv_wa    = fill_line[IWB-1:LB];
-      sb_w      = INW'(1) << fill_way;
-      sb_set    = tag_wv;
-    end
-    for (int w = 0; w < INW; w++)
-      for (int k = 0; k < NSB; k++)
-        sbv_wd[w*NSB + k] = (sb_w[w] && sb_s[k]) ? sb_set : sbv_cur[w*NSB + k];
+      lv_wa     = nc_iset;
+      lv_wd     = lv_cur & ~(INW'(1) << nc_iway);
+    end else if (st == S_FILLTAG || st == S_RETRY) begin
+      tag_we[fill_way] = (st == S_FILLTAG);
+      lv_wd[fill_way]  = !pois_n;                  // (S_RETRY: again, see pois)
+    end else lv_we = 1'b0;
   end
 
   // ---------------------------------------------------------------- replacement (tree PLRU)
@@ -905,18 +972,18 @@ module tetrium_fetch #(
       .raddr({ipu_set, f_lin[IWB-1:LB]}), .rdata({ipl_cur, ipl}));
   // victim: chosen in the first fill cycle from the vectors registered at the
   // miss (the first beat is written two cycles later at the earliest)
-  logic [INW-1:0] mv_tm, mv_v;
+  logic [INW-1:0] mv_tp, mv_v;
   logic [IPB-1:0] mv_pl;
-  always_ff @(posedge clk) begin mv_tm <= tmf; mv_v <= vf; mv_pl <= ipl; end
-  logic [1:0] ivict;
+  always_ff @(posedge clk) begin mv_tp <= tpf; mv_v <= vf; mv_pl <= ipl; end
   always_comb begin
     if (INW == 4)      ivict = mv_pl[0] ? {1'b1, mv_pl[IPB-1]} : {1'b0, mv_pl[INW > 2 ? 1 : 0]};
     else if (INW == 2) ivict = {1'b0, mv_pl[0]};
     else               ivict = 2'd0;
     for (int w = INW - 1; w >= 0; w--) if (!mv_v[w]) ivict = 2'(w);   // an empty way first
-    // the line is present with an invalidated sub-block: refill that way, so a
-    // line is never held twice (tag matches stay one-hot for the way select)
-    for (int w = 0; w < INW; w++) if (mv_tm[w]) ivict = 2'(w);
+    // a way has the line's partial tag: that way, so the partial tags of a set stay distinct
+    // (the line itself, invalid; or another line,
+    // ~1 % of the fills)
+    for (int w = 0; w < INW; w++) if (mv_tp[w]) ivict = 2'(w);
   end
   function automatic logic [1:0] ienc(input logic [INW-1:0] v);
     logic [1:0] r;
@@ -944,22 +1011,15 @@ module tetrium_fetch #(
   assign fw_lin   = f_lin;
   wire   fw_past  = (st == S_FW) && !fw_out && !fw_stale && fe_drained && f_past;
   assign f_req    = (st == S_FW) && !fw_out && !fw_stale && fe_drained && !f_past;
-  assign lt_v     = q_push && pg;
-  assign lt_sw    = {f_lin[14:12], lpf_way};
   assign ff_flt   = (st == S_FAULT);
-  // fills: a fetch walk; a TLB write drops the entries copying it
+  // fills: a fetch walk
   always_comb begin
-    fu_we = (st == S_FW) && f_done && w_ok; fu_wa = fw_a[12 +: FSB]; fu_ww = w_way;
-    fu_wd = {fw_a, w_e[24:5], w_e[4], w_e[1]};
+    it_we = (st == S_FW) && f_done && w_ok; it_wa = fw_a[12 +: FSB];
+    it_wd = {fw_a, w_e[24:5], w_e[4], w_e[1]};
   end
   always_ff @(posedge clk) begin
-    if (rst || lpf_kill) fu_v <= '0;
-    else begin
-      for (int i = 0; i < FUN; i++)
-        if (tw_v && tw_sw == {3'(i), fu_way[i]}) fu_v[i] <= 1'b0;
-      if (fu_we) fu_v[fu_wa] <= 1'b1;
-    end
-    if (fu_we) fu_way[fu_wa] <= fu_ww;
+    if (rst || lpf_kill) it_v <= '0;
+    else if (it_we) it_v[it_wa] <= 1'b1;
     if (rst) begin fw_out <= 1'b0; fw_stale <= 1'b0; end
     else begin
       if (f_req && f_acc) begin fw_out <= 1'b1; fw_a <= f_lin[31:12]; end
@@ -979,27 +1039,24 @@ module tetrium_fetch #(
     st_q <= st;
     if (ptr && (f_req && f_acc || f_done)) $display("F walk acc=%0d done=%0d fw_out=%0d st=%0d", f_req && f_acc, f_done, fw_out, st);
     if (ptr && st != st_q)
-      $display("F st %0d -> %0d f_lin=%08x lp_ok=%0d lpf=%0d:%05x ppn=%05x dr=%0d req=%0d", st_q, st, f_lin, lp_ok, lpf_v, lpf_vpn, fppn, fe_drained, f_req);
+      $display("F st %0d -> %0d f_lin=%08x lp_ok=%0d lpf=%0d:%05x ppn=%05x dr=%0d req=%0d", st_q, st, f_lin, lp_ok, fq_v, fq_vpn, fppn, fe_drained, f_req);
   end
 `endif
   // ---------------------------------------------------------------- FSM
   always_ff @(posedge clk) begin
-    if (rst) begin
+    if (rst) begin             // (no reset of fill_line / fill_tag, only used in a fill: it was a gate in a worst path)
       st       <= S_INIT;     // (also in simulation: distinct tags per way)
       init_cnt <= '0;
       f_valid  <= 1'b0;
       f_lin    <= '0;
       f_bip    <= '0;
       f_cs     <= '0;
-      f_nopred <= 1'b0;
       dv       <= 1'b0;
       tk       <= 1'b0;
-      poisoned <= 1'b0;
+      pois     <= 1'b0;
       ghist    <= '0;
       lsh      <= 1'b0;
       bwp      <= '0;
-      fill_line <= '0;
-      fill_tag <= '0;
       ia_pend  <= 1'b0;
     end else begin
       if (inv_all) ia_pend <= 1'b1;
@@ -1019,18 +1076,19 @@ module tetrium_fetch #(
         lsh <= bhit;
         if (bhit) ghist <= {ghist[GHW-2:0], hbit};
       end
+      // the boot redirect reads the ring slot of an id no block has written: the history
+      // starts empty instead (else X in a 4-state simulation, from the first branch on)
+      if (boot) ghist <= '0;
       if (redir_v) begin
         f_valid  <= 1'b1;
         f_bip    <= bip_rt;
         f_cs     <= redir_csb;
-        f_nopred <= redir_nopred;
       end else if (stop) begin
         f_valid  <= 1'b0;
       end else if (tk) begin
         f_bip    <= bip_rt;
         if (tk_fcs) f_cs <= tk_base;
       end else if (q_push) begin
-        f_nopred <= 1'b0;
         f_bip    <= seq_ip;
       end
       case (st)
@@ -1049,21 +1107,24 @@ module tetrium_fetch #(
             fill_line <= f_phy[31:4];
             fill_tag  <= f_phy[31:IWB];
             fill_way0 <= 1'b1;
-            poisoned  <= 1'b0;
-            fill_nc   <= pg && lpf_pcd;
+            pois      <= 1'b0;
+            fill_nc   <= !fq_np && fq_pcd;
           end
         end
         S_FILL: begin
           if (fill_way0) begin fill_way <= ivict; fill_way0 <= 1'b0; end
-          if (fill_hit_sn || fill_hit_st) poisoned <= 1'b1;
+          pois <= fill_hit_sn || pois_n;
           if (fill_done) st <= S_FILLTAG;
         end
         S_FILLTAG: begin
-          if (fill_hit_sn || fill_hit_st) poisoned <= 1'b1;
-          if (!inv_pend && wq_n == 3'd0 && !sh0_v && !sh1_v && !nc_inv) st <= S_RETRY;
+          pois <= fill_hit_sn || pois_n;
+          if (!inv_pend && !nc_inv) st <= S_RETRY;
         end
-        S_RETRY: begin
-          st <= S_RUN;       // BRAM re-read of f_lin happened this cycle
+        S_RETRY: begin       // BRAM re-read of f_lin happens in this cycle
+          // (the valid bits' write port: an invalidation goes first; a PCD line already left
+          // by fetch stays invalid)
+          pois <= fill_hit_sn || nc_inv || pois_n;
+          if (!inv_pend && !nc_inv) st <= S_RUN;
         end
         // walk, once nothing older is left; a redirect meanwhile only waits for it
         S_FW: if (f_done) st <= (w_ok || fw_stale) ? S_RUN : S_FAULT;
@@ -1072,7 +1133,9 @@ module tetrium_fetch #(
         default: st <= S_RUN;
       endcase
       // data of the BRAM is not valid for f_lin while filling / right after
-      if (st == S_FILL || st == S_FILLTAG || st == S_INIT) dv <= 1'b0;
+      // (nor the I-TLB entry read in the cycle a walk writes it)
+      // (nor a row read in the cycle an update writes it)
+      if (st == S_FILL || st == S_FILLTAG || st == S_INIT || it_we || pd_upd) dv <= 1'b0;
       if ((redir_v || stop) && (st == S_FAULT || (st == S_FW && !fw_out && !(f_req && f_acc))))
         st <= S_RUN;
       // a cache sweep (INVD / WBINVD in E) does not wait for a fetch translation: the walk is

@@ -38,9 +38,9 @@ module tetrium_mem #(
     input  logic [1:0]  m_sz,         // 0: 1 byte, 1: 2 bytes, 2: 4 bytes
     input  logic [31:0] m_lin,        // linear address of the first byte
     input  logic [31:2] m_lin4,       // word address of the next word
-    input  logic [$clog2(`DC_KB * 1024 / `DC_WAYS) - $clog2(`LINE_B) - 2:0] m_tset0, m_tset1,   // tag sets per line-parity bank (lin / lin + 4)
-    // paging: physical page of the access (A2 micro-TLB check / M replay), usable for the
-    // uop's access (rights, D), PCD; M replays a micro-TLB miss (holds, re-reads its rows)
+    input  logic [$clog2(`DC_KB * 1024 / `DC_WAYS) - $clog2(`LINE_B) - 1:0] m_tset0, m_tset1,   // tag set of lin (two copies: ways 0-3 / 4-7)
+    // paging: physical page of the access (A2 D-TLB check / M replay), usable for the
+    // uop's access (rights, D), PCD; M replays a D-TLB miss (holds, re-reads its rows)
     input  logic [31:12] m_ppn,
     input  logic        m_pok,
     input  logic        m_pcd,
@@ -83,18 +83,19 @@ module tetrium_mem #(
     // E-stage store address (hit check)
     input  logic [31:0] e_st_lin,
     input  logic [31:2] e_st_lin4,
-    input  logic [3*2*($clog2(`DC_KB * 1024 / `DC_WAYS) - $clog2(`LINE_B))-1:0] e_st_rc,   // copies of the store's rows (exec)
+    input  logic [4*($clog2(`DC_KB * 1024 / `DC_WAYS) - $clog2(`LINE_B))-1:0] e_st_rc,   // copies of the E port's tag row (exec, registered: x_tb's or the store's)
+    input  logic        e_thi,        // the E port checks the second line (lin + 4's) of the store / late load (exec, registered)
     output logic        e_st_hlo,
     output logic        e_st_hhi,
     output logic [7:0]  e_st_wlo,     // D-cache way of the store's words (one-hot: the hit vector)
     output logic [7:0]  e_st_whi,
     // E late port: re-read for a waiting load, line fill
-    input  logic        x_act,        // E owns the read port this cycle (registered in E)
+    input  logic        x_act,        // E owns the read port this cycle (registered in E; 2 cycles per read)
     input  logic [31:0] x_lin,
     input  logic [31:2] x_lin4,
     input  logic [1:0]  x_sz,
     input  logic        x_pcd,
-    output logic [31:0] x_data,       // data for x address (read issued last cycle)
+    output logic [31:0] x_data,       // data for x address (the cycle after the tag check, x_tb)
     output logic        x_hit,        // all needed bytes present
     output logic [3:0]  x_hb,         // per byte of x_data: its line hit
     output logic        x_cached,
@@ -111,6 +112,12 @@ module tetrium_mem #(
     input  logic        x_cd,
     output logic [3:0]  x_fcov,
     output logic [31:0] x_fdat,
+    // M3: the load that moved to E was a clean miss in M (still valid: no tag write since) and its per-byte line hits; E
+    // skipping its re-read (x_skip); the running fill is of the late load's missing line and has written its words (x_frdy)
+    output logic        x_mcl,
+    output logic [3:0]  x_mhb,
+    input  logic        x_skip,
+    output logic        x_frdy,
     // BIU: line fill
     output logic        fill_req,
     output logic [31:4] fill_line,
@@ -130,7 +137,7 @@ module tetrium_mem #(
     output logic        m_ldwait,
     output logic [15:0] m_fwd         // per load byte {valid, entry, lane[1:0]} of the store in E
 );
-  genvar w, b;
+  genvar w;
 `include "tetrium_mtype.svh"
   wire mrd = m_uw[UW_MRD_L] && !m_noacc;
 
@@ -144,7 +151,7 @@ module tetrium_mem #(
   localparam int TE    = TAGB + 1;                    // tag entry {valid, tag}
   // virtually indexed, physically tagged: the index must lie within the 4 KB page
   initial assert (WAYB <= 12) else $error("D-cache way larger than 4 KB (DC_KB / DC_WAYS)");
-  // physical word addresses of the access (page from the micro-TLB or the replay)
+  // physical word addresses of the access (page from the D-TLB or the replay)
   wire [31:2] p_a0 = {m_ppn, m_lin[11:2]};
   wire [31:2] p_a4 = {pg ? m_ppn : m_lin4[31:12], m_lin4[11:2]};
 
@@ -158,14 +165,10 @@ module tetrium_mem #(
   logic [31:2] pf_wa;               // first word of line N+1
   // (a store in E uses the tags: the lookup waits)
   wire         pfl     = PF && pf_pend && (st == S_RUN) && !x_tb && !e_st_v && !e_st_xp;
-  wire  [31:0] tx_lin  = pfl ? {pf_wa, 2'b00} : x_lin;    // late port tag address
-  wire  [31:2] tx_lin4 = pfl ? pf_wa : x_lin4;
   // E's store hit check and its late port share one tag read port: a uop whose load waits
   // (the late port's cycles, x_tb) does not complete, so its store is not checked then
   wire         tsel    = x_tb || pfl;
-  wire  [31:0] te_lin  = tsel ? tx_lin  : e_st_lin;
-  wire  [31:2] te_lin4 = tsel ? tx_lin4 : e_st_lin4;
-  logic [SETB-2:0] init_cnt;
+  logic [SETB-1:0] init_cnt;
 
   function automatic logic [3:0] szm(input logic [1:0] sz);     // byte mask of an access size
     return (sz == 2'd0) ? 4'b0001 : (sz == 2'd1) ? 4'b0011 : 4'b1111;
@@ -242,169 +245,157 @@ module tetrium_mem #(
   always_ff @(posedge clk) rx <= x_act;
 
   // ---------------------------------------------------------------- tags
-  // Per way, split into even / odd line banks.  The bytes of an access are in
-  // the line of its first byte and at most the next line (the line of the
-  // next word), which have opposite parity, so per access each bank needs one
-  // read port: 3 accesses (M load, E store hit, E late load); M reads both of
-  // its lines' sets straight from the M registers.
-  function automatic logic [SETB-2:0] bra(input logic [31:0] a, input logic [31:2] a4, input logic par);
-    return (a[LB] == par) ? a[WAYB-1:LB+1] : a4[WAYB-1:LB+1];
+  // One bank of 2^SETB sets (was two line-parity banks, read for both lines of an access at once).  Each
+  // port checks one line a cycle: M the line of lin (a load whose bytes cross into the next line is not done in M but in
+  // E's late path, 0.07-0.47 % of the loads), E the line exec asks for (e_thi: the second one, lin + 4's): a line-crossing
+  // store checks its two lines in two cycles, a line-crossing late load takes a second tag pass (L_CHK2), and while E waits
+  // for a fill (L_FW) the E port reads the missing line's set (the victim's valid / partial-tag ways).
+  // ports: [0] M, [1] E (store check / late load).  Tags alone (20-bit entries fill an MLAB / LUT RAM width); the valid
+  // bits of a set's ways are one RAM with the same read ports, written read-modify-write through a third port at the
+  // write address.
+  function automatic logic [SETB-1:0] lset(input logic [31:2] a);
+    return a[WAYB-1:LB];
   endfunction
-  // E port row and compared tag per bank, formed per source (registers) before the select
-  logic [SETB-2:0] te_ra [2];
-  logic [TAGB-1:0] te_tg [2];
-  logic [SETB-2:0] te_rx [2], te_rp [2], te_re [2];
-  always_comb
-    for (int b = 0; b < 2; b++) begin
-      logic [TAGB-1:0] gx, gp, ge;
-      te_rx[b] = bra(x_lin, x_lin4, 1'(b));
-      te_rp[b] = bra({pf_wa, 2'b00}, pf_wa, 1'(b));
-      te_re[b] = bra(e_st_lin, e_st_lin4, 1'(b));
-      gx = (x_lin[LB] == 1'(b)) ? x_lin[31:WAYB] : x_lin4[31:WAYB];
-      gp = pf_wa[31:WAYB];
-      ge = (e_st_lin[LB] == 1'(b)) ? e_st_lin[31:WAYB] : e_st_lin4[31:WAYB];
-      te_ra[b] = !tsel ? te_re[b] : pfl ? te_rp[b] : te_rx[b];
-      te_tg[b] = !tsel ? ge : pfl ? gp : gx;
-    end
-  // the E port row once per pair of ways and bank (te_ra drove all 8 ways' tag RAMs, fanout
-  // 168, a 2.4 ns first hop on the store-port / late-load paths); te_ra itself
-  // feeds the valid bits only.  Pairs 1-3 take the store's row from exec's register copies
-  // (e_st_rc): with the same inputs Quartus merged the copies
+  // the line the E port checks (registers): the store's / the late load's first or second one, DC_PF's next line; its tag
+  // is the compare
+  wire [31:2] te_ls = e_thi ? e_st_lin4 : e_st_lin[31:2];
+  wire [31:2] te_lx = e_thi ? x_lin4 : x_lin[31:2];
+  wire [31:2] te_l  = !tsel ? te_ls : pfl ? pf_wa : te_lx;
+  wire [TAGB-1:0] te_tg = te_l[31:WAYB];
+  // the E port row once per pair of ways (one row drove all 8 ways' tag RAMs, fanout 168, a 2.4 ns first hop on the
+  // store-port / late-load paths): exec registers the row already selected (M2: the late load's (x_tb next) or the
+  // store's, e_st_rc, 4 copies); DC_PF's lookup (pfl, decided here) keeps the select
   localparam int TRG = (NW + 1) / 2;
-  localparam int RW  = WAYB - LB;
-  logic [TRG*(SETB-1)-1:0] te_rak0, te_rak1;
+  logic [TRG*SETB-1:0] te_rak;
   generate
     for (w = 0; w < TRG; w = w + 1) begin : g_trak
-      wire [2*RW-1:0]  rc  = (w == 0) ? {e_st_lin4[WAYB-1:LB], e_st_lin[WAYB-1:LB]} : e_st_rc[((w - 1) % 3)*2*RW +: 2*RW];
-      wire [SETB-2:0]  re0 = !rc[0] ? rc[RW-1:1] : rc[2*RW-1:RW+1];    // bank 0: the line of even parity
-      wire [SETB-2:0]  re1 =  rc[0] ? rc[RW-1:1] : rc[2*RW-1:RW+1];
-      assign te_rak0[w*(SETB-1) +: SETB-1] = !tsel ? re0 : pfl ? te_rp[0] : te_rx[0];
-      assign te_rak1[w*(SETB-1) +: SETB-1] = !tsel ? re1 : pfl ? te_rp[1] : te_rx[1];
+      if (PF) begin : g_pf
+        assign te_rak[w*SETB +: SETB] = lset(te_l);
+      end else begin : g_q
+        assign te_rak[w*SETB +: SETB] = e_st_rc[w*SETB +: SETB];
+      end
     end
   endgenerate
+  wire [SETB-1:0] te_rv = te_rak[SETB-1:0];   // the valid bits' E read row
 `ifdef SIM
   always_ff @(posedge clk)
-    if (!rst && (te_rak0 != {TRG{te_ra[0]}} || te_rak1 != {TRG{te_ra[1]}})) $fatal(1, "mem: E-port row copy differs");
+    if (!rst && te_rak != {TRG{lset(te_l)}}) $fatal(1, "mem: E-port row copy differs");
 `endif
-`ifdef SIM
-  always_ff @(posedge clk)
-    for (int b = 0; b < 2; b++)
-      if (!rst && (te_ra[b] != bra(te_lin, te_lin4, 1'(b)) ||
-                   te_tg[b] != ((te_lin[LB] == 1'(b)) ? te_lin[31:WAYB] : te_lin4[31:WAYB])))
-        $fatal(1, "mem: E port row / tag select differs");
-`endif
-  // [bank][way]: ports [0] M (each bank: the set of whichever of lin / lin + 4 has its line
-  // parity: both lines of a line-crossing access in one read), [1] E (store check / late load).
-  // Tags alone (20-bit entries fill an MLAB / LUT RAM width); the valid bits of a set's
-  // ways are one RAM per bank with the same read ports, written read-modify-write
-  // through a fourth port at the write address.
-  logic [2*TAGB-1:0] tg [2][NW];
-  logic [2*NW-1:0]   vb [2];       // [p*NW + w]
-  logic [NW-1:0]     vb_cur [2];
-  logic [1:0]      tag_we [2];     // per bank: write one way / all ways
-  logic [NW-1:0]   tag_wv;         // ways written
-  logic [SETB-2:0] tag_wa;
+  // M's data way comes from a partial tag alone, PTB = 8 bits: tag[7:0] ^ tag[15:8] (tag bit 0 = address
+  // bit WAYB); the M port's RAMs hold it in place of tag[7:0] (with the other bits the tag is
+  // still unique), the E port's hold the plain tags.  The valid ways of a set have distinct partial
+  // tags: a fill goes to the valid way with the line's partial tag, if any (vict).  The full
+  // compare only decides the hit.  (Lines whose pages are 0x101000 apart cannot both be in a
+  // set; the hash keeps 1 MB strides apart.)
+  localparam int   PTB = 8;
+  function automatic logic [PTB-1:0] pth(input logic [31:WAYB] t);
+    return t[WAYB +: PTB] ^ t[WAYB + PTB +: PTB];
+  endfunction
+  logic [TAGB-1:0] tgm [NW];       // port M: {tag[TAGB-1:PTB], partial tag}
+  logic [TAGB-1:0] tge [NW];       // port E: tag
+  logic [2*NW-1:0] vb;             // [p*NW + w]
+  logic [NW-1:0]   vb_cur;
+  logic            tag_we;         // write the ways tag_wv
+  logic [NW-1:0]   tag_wv;
+  logic [SETB-1:0] tag_wa;
   logic [TE-1:0]   tag_wd;         // {valid, tag}
   generate
-  for (b = 0; b < 2; b = b + 1) begin : g_tbank
+    // (M's row: two copies of lin's set from A, one per half of the ways)
     for (w = 0; w < NW; w = w + 1) begin : g_tway
-      tetrium_lutram #(.AW(SETB-1), .DW(TAGB), .NR(2)) u_tag (
-          .clk(clk), .clr(rst), .we(tag_we[b][0] && tag_wv[w]), .waddr(tag_wa), .wdata(tag_wd[TAGB-1:0]),
-          .raddr({b ? te_rak1[(w/2)*(SETB-1) +: SETB-1] : te_rak0[(w/2)*(SETB-1) +: SETB-1], b ? m_tset1 : m_tset0}),
-          .rdata(tg[b][w]));
+      tetrium_lutram #(.AW(SETB), .DW(TAGB), .NR(1)) u_tagm (
+          .clk(clk), .clr(rst), .we(tag_we && tag_wv[w]), .waddr(tag_wa), .wdata({tag_wd[TAGB-1:PTB], pth(tag_wd[TAGB-1:0])}),
+          .raddr((w < NW / 2) ? m_tset0 : m_tset1), .rdata(tgm[w]));
+      tetrium_lutram #(.AW(SETB), .DW(TAGB), .NR(1)) u_tage (
+          .clk(clk), .clr(rst), .we(tag_we && tag_wv[w]), .waddr(tag_wa), .wdata(tag_wd[TAGB-1:0]),
+          .raddr(te_rak[(w/2)*SETB +: SETB]), .rdata(tge[w]));
     end
-    logic [NW-1:0] vwd;
-    always_comb
-      for (int i = 0; i < NW; i++) vwd[i] = tag_wv[i] ? tag_wd[TAGB] : vb_cur[b][i];
-    tetrium_lutram #(.AW(SETB-1), .DW(NW), .NR(3)) u_vb (
-        .clk(clk), .clr(rst), .we(tag_we[b][0]), .waddr(tag_wa), .wdata(vwd),
-        .raddr({tag_wa, te_ra[b], b ? m_tset1 : m_tset0}),
-        .rdata({vb_cur[b], vb[b]}));
-  end
   endgenerate
-  // hit vector of the line of word address a on port p (its line's bank)
-  function automatic logic [NW-1:0] hv(input logic [31:2] a, input int p);
+  logic [NW-1:0] vwd;
+  always_comb
+    for (int i = 0; i < NW; i++) vwd[i] = tag_wv[i] ? tag_wd[TAGB] : vb_cur[i];
+  tetrium_lutram #(.AW(SETB), .DW(NW), .NR(3)) u_vb (
+      .clk(clk), .clr(rst), .we(tag_we), .waddr(tag_wa), .wdata(vwd),
+      .raddr({tag_wa, te_rv, m_tset0}),
+      .rdata({vb_cur, vb}));
+`ifdef SIM
+  // hit vector of the line of word address a on the E port (the port must read a's set)
+  function automatic logic [NW-1:0] hv(input logic [31:2] a);
     logic [NW-1:0] r;
-    for (int w = 0; w < NW; w++) begin
-      logic [TAGB-1:0] t;
-      logic            v;
-      t = a[LB] ? tg[1][w][p*TAGB +: TAGB] : tg[0][w][p*TAGB +: TAGB];
-      v = a[LB] ? vb[1][p*NW + w] : vb[0][p*NW + w];
-      r[w] = v && (t == a[31:WAYB]);
-    end
+    for (int w = 0; w < NW; w++) r[w] = vb[NW + w] && (tge[w] == a[31:WAYB]);
     return r;
   endfunction
+`endif
   function automatic logic [2:0] wenc(input logic [NW-1:0] v);
     logic [2:0] r;
     r = '0;
     for (int w = 0; w < NW; w++) if (v[w]) r = r | 3'(w);
     return r;
   endfunction
-  // valid bits of the ways of word address a's set (port p)
-  function automatic logic [NW-1:0] vv(input logic [31:2] a, input int p);
-    return a[LB] ? vb[1][p*NW +: NW] : vb[0][p*NW +: NW];
+  // M: the partial tag compare selects the data way (mpv), the rest of the tag decides the hit (mhv).  Per bit pair
+  // tag bit ^ page bit i ^ page bit i + 8: the hash folds into the compare LUTs, two levels from the tag RAM and the page
+  // registers (keep: Quartus otherwise shares the hash between the compares and spreads them over more levels).
+  // (paging off: m_ppn is lin's page)
+  function automatic logic [PTB/2-1:0] pcmp(input logic [PTB-1:0] t, input logic [31:WAYB] pa);   // per bit pair: equal
+    logic [PTB/2-1:0] r;
+    for (int i = 0; i < PTB / 2; i++) r[i] = (t[2*i +: 2] ^ pa[WAYB + 2*i +: 2] ^ pa[WAYB + PTB + 2*i +: 2]) == 2'b00;
+    return r;
   endfunction
-  // M: compare both banks' entries with the page of lin (that of lin + 4 too, but for an
-  // access crossing into the next page with paging off), then pick by the line's parity
-  // (the bank select sits after the compare). A page crossing goes from the page's last line
-  // (odd) to the next page's first (even): its second line is in bank 0, compared on its own.
-  // (a page crossing with paging off: the first word is in the page's last line, odd, bank 1, so
-  //  bank 0 serves only the second word then and compares with its page, selected ahead of the
-  //  compare from registers: the bank select after the compare is a 2:1 (it was 3:1 with a
-  //  compare of its own: tag RAM -> hv_hi -> mdat was a worst path))
-  logic [NW-1:0] mhv_b [2];
-  wire          m_upx  = !pg && (m_lin4[11:2] == '0);     // (else p_a4's page is p_a0's)
-  // (paging off: lin + 4's own tag serves bank 0 in every case, as the first word in bank 0 has
-  //  its second in the same line, and the page of lin is its own; the page-crossing compare
-  //  m_upx is off the path, m_lin4 -> m_upx -> mtg0 -> mdat was a worst path)
-  wire [TAGB-1:0] mtg0 = pg ? p_a0[31:WAYB] : m_lin4[31:WAYB];
-`ifdef SIM
-  wire [TAGB-1:0] r_mtg0 = m_upx ? m_lin4[31:WAYB] : p_a0[31:WAYB];
-  always_ff @(posedge clk)
-    if (!rst && m_valid && mrd && (!m_lin[LB] || !m_lin4[LB]) && mtg0 != r_mtg0)
-      $fatal(1, "mem: bank 0 tag differs from the page-crossing form (%08x)", m_lin);
-`endif
-  always_comb
-    for (int w = 0; w < NW; w++) begin
-      mhv_b[0][w] = vb[0][w] && (tg[0][w][0 +: TAGB] == mtg0);
-      mhv_b[1][w] = vb[1][w] && (tg[1][w][0 +: TAGB] == p_a0[31:WAYB]);
+  (* keep *) wire [NW-1:0] mpv;
+  generate
+    for (w = 0; w < NW; w = w + 1) begin : g_mpc
+      (* keep *) wire [PTB/2-1:0] c = pcmp(tgm[w][PTB-1:0], p_a0[31:WAYB]);
+      assign mpv[w] = vb[w] && (&c);
     end
-  wire [NW-1:0] hv_lo  = m_lin[LB] ? mhv_b[1] : mhv_b[0];
-  wire [NW-1:0] hv_hi  = m_lin4[LB] ? mhv_b[1] : mhv_b[0];
+  endgenerate
+  logic [NW-1:0] mhv;
+  always_comb
+    for (int w = 0; w < NW; w++) mhv[w] = mpv[w] && (tgm[w][TAGB-1:PTB] == p_a0[31:WAYB+PTB]);
+  wire h_m = |mhv;                  // the line of lin hits
+  wire ok_now;
+  logic        dsaved;
+  wire [3:0] m_xl;
+  wire [3:0]  fhit;
 `ifdef SIM
+  wire [3:0] ck_bm = szm(m_sz);
   always_ff @(posedge clk)
-    if (!rst && m_valid && m_upx && !m_lin[LB]) $fatal(1, "mem: page crossing with the first word in bank 0 (%08x)", m_lin);
+    if (!rst && m_valid && mrd) begin
+      if (!$onehot0(mpv)) $fatal(1, "mem: two valid ways of a set share a partial tag (%08x: %b)", m_lin, mpv);
+      if (ok_now && !rx && !dsaved && |((m_data ^ wsel(mhv, mhv, m_xl)) & ~{{8{fhit[3]}}, {8{fhit[2]}}, {8{fhit[1]}}, {8{fhit[0]}}} &
+                                        {{8{ck_bm[3]}}, {8{ck_bm[2]}}, {8{ck_bm[1]}}, {8{ck_bm[0]}}}))
+        $fatal(1, "mem: partial tag data select differs (%08x)", m_lin);
+    end
 `endif
 `ifdef SIM
   always_ff @(posedge clk)
     if (!rst && m_valid && mrd && !pg && m_ppn != m_lin[31:12]) $fatal(1, "mem: paging off but the page of lin differs (%08x)", m_lin);
 `endif
-  // E port: each bank compares its entries with the tag of the line it read (that of lin,
-  // or of lin + 4 when that line has the bank's parity), then lo / hi pick their bank
-  // (a non-crossing access reads both of its words' lines from the same bank)
-  logic [NW-1:0] ehv_b [2];
+  // E port: the hit vector of the line it read; the store's (both lines' outputs: exec keeps the first line's over a
+  // line-crossing store's second check cycle)
+  logic [NW-1:0] ehv;
   always_comb
-    for (int b = 0; b < 2; b++) begin
-      for (int w = 0; w < NW; w++) ehv_b[b][w] = vb[b][NW + w] && (tg[b][w][TAGB +: TAGB] == te_tg[b]);
-    end
-  wire [NW-1:0] ehv_lo = te_lin[LB] ? ehv_b[1] : ehv_b[0];
-  wire [NW-1:0] ehv_hi = te_lin4[LB] ? ehv_b[1] : ehv_b[0];
-  wire [NW-1:0] xhv_lo = ehv_lo;                  // (E samples these only when !pfl)
-  wire [NW-1:0] xhv_hi = ehv_hi;
-  wire h_lo   = |hv_lo;
-  wire h_hi   = |hv_hi;
-  wire xh_lo0 = |xhv_lo;
-  wire xh_hi0 = |xhv_hi;
-  assign e_st_hlo = |ehv_lo;
-  assign e_st_hhi = |ehv_hi;
-  // (the hit vectors themselves, one-hot: W decodes nothing, and the way encode is off the
-  //  st_lin4 -> tag row -> tag compare -> w_whi path, a worst path)
-  assign e_st_wlo = 8'(ehv_lo);
-  assign e_st_whi = 8'(ehv_hi);
+    for (int w = 0; w < NW; w++) ehv[w] = vb[NW + w] && (tge[w] == te_tg);
+  // the valid ways with the partial tag of the line read (for a fill's victim): registered in the late port's cycles
+  // (x_tb: the tag checks and the wait for the fill, L_FW reading the missing line) per line of the load (a fill in
+  // between makes E check again, an invalidation leaves a way that may as well be taken)
+  logic [NW-1:0] epv, epv_ql, epv_qh;
+  always_comb
+    for (int w = 0; w < NW; w++) epv[w] = vb[NW + w] && (pth(tge[w]) == pth(te_tg));
+  always_ff @(posedge clk) if (x_tb) begin if (e_thi) epv_qh <= epv; else epv_ql <= epv; end
+  // (M3b: a late load of the line being filled hits the fill's way once the words it needs are written (fj_*))
+  logic fj_lo, fj_hi;
+  logic xh_lo;      // first line hit of the last E re-read (registered); M's when the uop moved to E (M3: no re-read, a miss)
+  wire [NW-1:0] xhv = ehv | ((e_thi ? fj_hi : fj_lo) ? fw1h : '0);   // (E samples it only when !pfl)
+  wire xh0 = |xhv;
+  assign e_st_hlo = |ehv;
+  assign e_st_hhi = |ehv;
+  // (the hit vector itself, one-hot: W decodes nothing, and the way encode is off the
+  //  tag row -> tag RAM -> tag compare -> w_whi path, a worst path)
+  assign e_st_wlo = 8'(ehv);
+  assign e_st_whi = 8'(ehv);
 `ifdef SIM
   always_ff @(posedge clk)
-    if (!rst && (!$onehot0(ehv_lo) || !$onehot0(ehv_hi) || (w_v && w_hlo && !$onehot(w_wlo)) || (w_v && w_hhi && !$onehot(w_whi))))
-      $fatal(1, "mem: store hit vector not one-hot (lo %b hi %b, W %b %b)", ehv_lo, ehv_hi, w_wlo, w_whi);
+    if (!rst && (!$onehot0(ehv) || (w_v && w_hlo && !$onehot(w_wlo)) || (w_v && w_hhi && !$onehot(w_whi))))
+      $fatal(1, "mem: store hit vector not one-hot (%b, W %b %b)", ehv, w_wlo, w_whi);
 `endif
 
   // the access needs its second word / its bytes cross into the next line
@@ -413,10 +404,12 @@ module tetrium_mem #(
   // per load byte k: it lies in the next line (line offset + k overflows)
   function automatic logic [3:0] xline(input logic [LB-1:0] o);
     logic [3:0] r;
-    for (int k = 0; k < 4; k++) r[k] = (({1'b0, o} + (LB+1)'(k)) >> LB) != 0;
+    // (offset + k past the line's end: the last word of the line and o[1:0] + k > 3; as a sum Quartus built a carry chain,
+    //  m_lin -> m_xl -> M1's bank selects)
+    for (int k = 0; k < 4; k++) r[k] = (&o[LB-1:2]) && ({1'b0, o[1:0]} + 3'(k) > 3'd3);
     return r;
   endfunction
-  wire [3:0] m_xl = xline(m_lin[LB-1:0]);
+  assign m_xl = xline(m_lin[LB-1:0]);
   wire [3:0] x_xl = xline(x_lin[LB-1:0]);
   wire       m_xline = |(m_xl & szm(m_sz));
   wire       x_xline = |(x_xl & szm(x_sz));
@@ -426,10 +419,23 @@ module tetrium_mem #(
   // follows the registered rx (a mux on registers, parallel to the BRAM read).
   // The hit-way selects stay separate (each port's own hit vectors).
   wire [2:0] so = rx ? x_lin[2:0] : m_lin[2:0];
-  logic [31:0] wd [NW];             // the 4 bytes at the access address, per way
+  // (an 8:1 byte select per way and bit before: here a 2:1 bank select per byte lane, then a 4:1 lane rotate: the same two
+  //  levels, about a third fewer LUTs.  Lane j of the access is in the word of lin (bank so[2]) when j >= so[1:0], else in
+  //  the next word (the other bank); byte k is lane so[1:0] + k)
+  logic [3:0] lsel;                 // per lane: 1 = the odd-word bank
+  always_comb for (int j = 0; j < 4; j++) lsel[j] = so[2] ^ (2'(j) < so[1:0]);
+  (* keep *) logic [31:0] wl [NW];  // the access's byte in each lane, per way
+  (* keep *) logic [31:0] wd [NW];  // the 4 bytes at the access address, per way (keep: M1's AND-OR takes them as they are)
   always_comb
+    for (int w = 0; w < NW; w++) begin
+      for (int j = 0; j < 4; j++) wl[w][j*8 +: 8] = lsel[j] ? rd_o[w][j*8 +: 8] : rd_e[w][j*8 +: 8];
+      wd[w] = 32'({wl[w], wl[w]} >> {so[1:0], 3'b000});
+    end
+`ifdef SIM
+  always_ff @(posedge clk)
     for (int w = 0; w < NW; w++)
-      wd[w] = 32'((so[2] ? {rd_e[w], rd_o[w]} : {rd_o[w], rd_e[w]}) >> {so[1:0], 3'b000});
+      if (!rst && wd[w] != 32'((so[2] ? {rd_e[w], rd_o[w]} : {rd_o[w], rd_e[w]}) >> {so[1:0], 3'b000})) $fatal(1, "mem: lane rotate differs");
+`endif
   function automatic logic [31:0] wsel(input logic [NW-1:0] hlo, input logic [NW-1:0] hhi, input logic [3:0] xl);
     logic [31:0] r;
     r = '0;
@@ -438,8 +444,31 @@ module tetrium_mem #(
         if (xl[k] ? hhi[w] : hlo[w]) r[k*8 +: 8] = r[k*8 +: 8] | wd[w][k*8 +: 8];
     return r;
   endfunction
-  wire [31:0] cdat = wsel(hv_lo, hv_hi, m_xl);        // M path
-  assign x_data    = wsel(xhv_lo, xhv_hi, x_xl);      // E late port
+`ifdef SIM
+  // M path before M1 (partial tag ways: some other line's bytes when the load misses, which E re-reads then)
+  logic [31:0] cdat;
+  always_comb cdat = wsel(mpv, mpv, m_xl);
+`endif
+  // E late port: the rows are read twice (x_act two cycles), the hit ways of the tag check in the
+  // second are registered and select the data read by it
+  logic [NW-1:0] xq_lo, xq_hi;
+  // (M4: the first line's ways from the first pass, held over a line-crossing load's second (e_thi); the second line's
+  //  from the second, else the same line's)
+  always_ff @(posedge clk) begin if (!e_thi) xq_lo <= xhv; xq_hi <= xhv; end    // (used in L_DEC alone)
+  always_comb x_data    = wsel(xq_lo, xq_hi, x_xl);
+`ifdef SIM
+  // same data as with the select in the check's own cycle
+  logic        xs_v, xs_h;
+  logic [31:0] xs_d;
+  logic  [31:0] xs_n;
+  always_comb xs_n = wsel(e_thi ? xq_lo : xhv, xhv, x_xl);
+  always_ff @(posedge clk) begin
+    xs_v <= !rst && rx && x_act && x_tb && (e_thi || !x_xline);    // (the last tag pass)
+    xs_d <= xs_n;
+    xs_h <= x_hit && !fj_lo && !fj_hi;    // (M3b: a joined fill's word may be written at the first read's edge)
+    if (!rst && xs_v && xs_h && (x_data !== xs_d || !rx)) $fatal(1, "mem: late load data differs from the single-cycle select (%08x)", x_lin);
+  end
+`endif
 
   // ---------------------------------------------------------------- store-to-load forwarding
   // Byte lanes of aligned words: the load's two words {m_lin[31:2], m_lin4}
@@ -477,8 +506,10 @@ module tetrium_mem #(
     end
     return {h, d};
   endfunction
-  wire [35:0] fw0 = fwdw(0);
-  wire [35:0] fw1 = fwdw(1);
+  logic [35:0] fw0;
+  always_comb fw0 = fwdw(0);
+  logic [35:0] fw1;
+  always_comb fw1 = fwdw(1);
   // an offset match in another page (the forwarded data is wrong): the load waits
   function automatic logic fpbad(input int k, input logic [31:12] pg_k);
     return (w_v    && fq_w[k][0] && |w_be0 && pg_k != w_a0[31:12]) ||
@@ -486,11 +517,12 @@ module tetrium_mem #(
            (l_st_v && fq_l[k][0] && |l_be0 && pg_k != l_a0[31:12]) ||
            (l_st_v && fq_l[k][1] && |l_be1 && pg_k != l_a1[31:12]);
   endfunction
-  wire fbad = fpbad(0, p_a0[31:12]) || (m_two && fpbad(1, p_a4[31:12]));
+  logic fbad;
+  always_comb fbad = fpbad(0, p_a0[31:12]) || (m_two && fpbad(1, p_a4[31:12]));
   // lanes -> load bytes (byte k of the load is lane m_lin[1:0] + k of the word pair)
   wire [7:0]  fh8 = {fw1[35:32], fw0[35:32]};
   wire [63:0] fd8 = {fw1[31:0], fw0[31:0]};
-  wire [3:0]  fhit = 4'(fh8 >> m_lin[1:0]);
+  assign fhit = 4'(fh8 >> m_lin[1:0]);
   wire [31:0] fdat = 32'(fd8 >> {m_lin[1:0], 3'b000});
 `ifdef SIM
   // the full-address forwarding it replaces: same bytes wherever the load does not wait
@@ -507,7 +539,8 @@ module tetrium_mem #(
     return {h, d};
   endfunction
   wire [3:0]  fr_m = szm(m_sz);
-  wire [35:0] fr0 = fwdr(p_a0), fr1 = fwdr(p_a4);
+  logic [35:0] fr0, fr1;
+  always_comb begin fr0 = fwdr(p_a0); fr1 = fwdr(p_a4); end
   wire [3:0]  fr_h = 4'({fr1[35:32], fr0[35:32]} >> m_lin[1:0]);
   wire [31:0] fr_d = 32'({fr1[31:0], fr0[31:0]} >> {m_lin[1:0], 3'b000});
   always_ff @(posedge clk)
@@ -516,9 +549,11 @@ module tetrium_mem #(
         if (fr_m[k] && (fr_h[k] != fhit[k] || (fr_h[k] && fr_d[k*8 +: 8] != fdat[k*8 +: 8])))
           $fatal(1, "mem: offset forwarding differs from the full compare (lin %08x byte %0d)", m_lin, k);
 `endif
+`ifdef SIM
   logic [31:0] mb;
   always_comb
     for (int k = 0; k < 4; k++) mb[k*8 +: 8] = fhit[k] ? fdat[k*8 +: 8] : cdat[k*8 +: 8];
+`endif
   // store in E: which of its (future W) entry lanes each load byte takes
   function automatic logic [15:0] fwde();
     logic [15:0] r;
@@ -546,20 +581,19 @@ module tetrium_mem #(
     return r;
   endfunction
   wire [1:0] mt_m0 = mtype(p_a0);
-  wire [1:0] mt_m1 = mtype(p_a4);
   wire [1:0] mt_x0 = mtype(x_lin[31:2]);
   wire [1:0] mt_x1 = mtype(x_lin4);
-  wire cached   = mt_m0[0] && (mt_m1[0] || !m_two) && !m_pcd;
-  // (paging: the page usable, the access within it, no untranslated store in E)
-  wire m_xpage  = (m_sz == 2'd1) ? (m_lin[11:0] == 12'hFFF) : (m_sz == 2'd2) ? (m_lin[11:0] > 12'hFFC) : 1'b0;
+  // (M4: an access done in M is within one line: its memory type is that of lin)
+  wire cached   = mt_m0[0] && !m_pcd;
+  // (paging: the page usable, the access within it (a page crossing is a line crossing), no untranslated store in E)
   // (ok_nx: except an x87 store in E waiting for its data, e_st_fx: such a store holds E, so the load
   //  is held in M (dsaved, dsok by ok_nx), waits there and takes the store's bytes by m_fwd when E
   //  moves on, instead of E's late path; without an FPU e_st_fx is 0 and ok_nx = ok_now)
-  wire ok_nx    = cached && h_lo && (h_hi || !m_xline) && !rx && m_pok && !(pg && m_xpage) &&
+  wire ok_nx    = cached && h_m && !m_xline && !rx && m_pok &&
                   !(e_st_xp && !e_st_fx) && !fbad;
-  wire ok_now   = ok_nx && !e_st_fx;
+  assign ok_now   = ok_nx && !e_st_fx;
 
-  logic        dsaved, dsok;
+  logic        dsok;
   logic [31:0] dsave;
   logic        sinv_v;               // snoop invalidation pending (applied to the tags next)
   logic [31:4] sinv_l;
@@ -579,17 +613,42 @@ module tetrium_mem #(
     else if (m_valid && mrd && hold_e && !dsaved && !rx && !m_rp) begin
       dsaved <= 1'b1;
       dsok   <= ok_nx && !snp_v && !sinv_v;
-      dsave  <= mb;
+      dsave  <= m_data;           // (= the cache / forwarded bytes: dsaved is clear)
     end else if (snp_v) dsok <= 1'b0;
   end
-  assign m_data   = dsaved ? dsave : mb;
+  // M's load data in one AND-OR per byte: the ways' bytes (selected by the partial tag compare alone: M4, the access is
+  // in lin's line, the select is per way), the forwarded bytes and the saved data (their selects are early).  Was:
+  // bank select -> per-byte line select -> way AND-OR -> forwarding mux -> saved-data mux, the CPU's worst path (M1)
+  // (levels: tag RAM -> bit-pair compare -> partial tag hit -> 3 partial ORs (ways 0-2, 3-5, 6-7) -> the forwarded /
+  //  saved byte or the OR; keep: Quartus otherwise merges the selects into more levels)
+  (* keep *) wire [3:0]  mxs = fhit | {4{dsaved}};
+  (* keep *) wire [31:0] mx  = dsaved ? dsave : fdat;
+  (* keep *) logic [31:0] mo0, mo1, mo2;
+  always_comb begin
+    mo0 = '0; mo1 = '0; mo2 = '0;
+    for (int k = 0; k < 4; k++)
+      for (int w = 0; w < NW; w++) begin
+        if (w < 3)      mo0[k*8 +: 8] = mo0[k*8 +: 8] | ({8{mpv[w]}} & wd[w][k*8 +: 8]);
+        else if (w < 6) mo1[k*8 +: 8] = mo1[k*8 +: 8] | ({8{mpv[w]}} & wd[w][k*8 +: 8]);
+        else            mo2[k*8 +: 8] = mo2[k*8 +: 8] | ({8{mpv[w]}} & wd[w][k*8 +: 8]);
+      end
+  end
+  always_comb
+    for (int k = 0; k < 4; k++) m_data[k*8 +: 8] = mxs[k] ? mx[k*8 +: 8] : (mo0[k*8 +: 8] | mo1[k*8 +: 8] | mo2[k*8 +: 8]);
+`ifdef SIM
+  // the same data as the select chain it replaces, every cycle
+  always_ff @(posedge clk)
+    if (!rst && m_data != (dsaved ? dsave : mb)) $fatal(1, "mem: M1 load data differs (%08x)", m_lin);
+`endif
   assign m_ldwait = mrd && (dsaved ? (!dsok || e_st_fx) : !ok_now);
   // (not gated by the hit check: a load that misses is re-read later anyway)
-  assign m_fwd    = mrd ? fwde() : 16'h0;
+  always_comb m_fwd    = mrd ? fwde() : 16'h0;
 
   // ---------------------------------------------------------------- E late port results
-  assign x_hit    = xh_lo0 && (xh_hi0 || !x_xline);
-  always_comb for (int k = 0; k < 4; k++) x_hb[k] = x_xl[k] ? xh_hi0 : xh_lo0;
+  // (M4: a line-crossing load's second pass (e_thi) has the first line's hit from the first, xh_lo)
+  wire   xl_h     = e_thi ? xh_lo : xh0;
+  assign x_hit    = xl_h && (e_thi ? xh0 : !x_xline);
+  always_comb for (int k = 0; k < 4; k++) x_hb[k] = x_xl[k] ? (e_thi && xh0) : xl_h;
   assign x_cached = mt_x0[0] && (mt_x1[0] || !x_two) && !x_pcd;
 
   // ---------------------------------------------------------------- replacement (tree PLRU)
@@ -650,16 +709,16 @@ module tetrium_mem #(
   // a snoop of the line being filled (its data may predate the DMA write): the fill's
   // tag is written invalid and the waiting load re-reads (misses, fills again)
   logic        fsn;
-  wire         fsn_now = snp_v && (snp_line == fl);
+  wire         fsn_now = snp_v && (snp_line[31:LB] == fl[31:LB]);
   // the pending invalidation goes first; the fill's tag write waits for it
   wire         ftag = (st == S_FILLTAG) && !sinv_v;
   logic        ia_pend;
   assign inv_busy = ia_pend || (st == S_INIT);
   // the missing line of the waiting load and its set's valid ways
-  logic xh_lo;      // first line hit of the last E re-read (registered)
-  always_ff @(posedge clk) if (rx) xh_lo <= xh_lo0;
+  always_ff @(posedge clk) if (rx && x_act && !e_thi) xh_lo <= xh0;    // (the first tag pass)
+                           else if (m_adv) xh_lo <= 1'b0;
   wire [31:2]   mline = pfl ? pf_wa : xh_lo ? x_lin4 : x_lin[31:2];
-  wire [NW-1:0] mval  = vv(mline, 1);
+  wire [NW-1:0] mval  = vb[NW +: NW];      // (the E port reads mline's set: L_FW, DC_PF's lookup)
   assign pl_ra = mline[WAYB-1:LB];
   always_comb begin
     for (int k = 0; k < 4; k++) begin
@@ -672,37 +731,114 @@ module tetrium_mem #(
     end
   end
   logic [2:0] vict;
+  // (the valid way with the line's partial tag, ~3 % of the fills; DC_PF's lookup: in the same cycle)
+  // (M3a: in the first cycle after E skipped its re-read, the ways M saw; then the late port's, read in every x_tb cycle)
+  logic xs1;
+  logic [NW-1:0] xm_pv;
+  always_ff @(posedge clk) xs1 <= x_skip;
+  wire [NW-1:0] mpv_f = pfl ? epv : xs1 ? xm_pv : xh_lo ? epv_qh : epv_ql;
   always_comb begin
     vict = plru_victim(pl_rd);
     for (int w = NW - 1; w >= 0; w--) if (!mval[w]) vict = 3'(w);    // an empty way first
+    if (|mpv_f) vict = wenc(mpv_f);
   end
+`ifdef SIM
+  // (no valid way but the victim has the partial tag of the line to be filled)
+  always_ff @(posedge clk)
+    if (!rst && st == S_RUN && x_fill)
+      for (int w = 0; w < NW; w++)
+        if (vict != 3'(w) && mval[w] && epv[w])
+          $fatal(1, "mem: the victim leaves another way with the line's partial tag (%08x)", {mline, 2'b00});
+`endif
   always_comb begin
-    tag_we[0] = 2'b00; tag_we[1] = 2'b00;
-    tag_wv = '0; tag_wa = fl[WAYB-1:LB+1]; tag_wd = {1'b1, fl[31:WAYB]};
+    tag_we = 1'b0;
+    tag_wv = '0; tag_wa = fl[WAYB-1:LB]; tag_wd = {1'b1, fl[31:WAYB]};
     if (st == S_INIT) begin
-      tag_we[0] = 2'b01; tag_we[1] = 2'b01; tag_wv = '1; tag_wa = init_cnt; tag_wd = '0;
+      tag_we = 1'b1; tag_wv = '1; tag_wa = init_cnt; tag_wd = '0;
     end else if (sinv_v) begin
-      tag_we[sinv_l[LB]] = 2'b01; tag_wv = '1; tag_wa = sinv_l[WAYB-1:LB+1]; tag_wd = '0;
+      tag_we = 1'b1; tag_wv = '1; tag_wa = sinv_l[WAYB-1:LB]; tag_wd = '0;
     end else if (st == S_FILLTAG) begin
-      tag_we[fl[LB]] = 2'b01; tag_wv[fw] = 1'b1; tag_wd = {!(fsn || fsn_now), fl[31:WAYB]};
+      tag_we = 1'b1; tag_wv[fw] = 1'b1; tag_wd = {!(fsn || fsn_now), fl[31:WAYB]};
     end else if (fvi) begin
-      tag_we[fl[LB]] = 2'b01; tag_wv[fw] = 1'b1; tag_wd = '0;
+      tag_we = 1'b1; tag_wv[fw] = 1'b1; tag_wd = '0;
     end
   end
   assign x_fill_done = ftag;
+  // ---------------------------------------------------------------- M3: M's clean miss, the running fill's words
+  // (a) M's check of a load that misses cleanly (cacheable, page usable, no store conflict, M's own read cycle, no saved
+  //     data) is registered when the uop moves to E with its per-byte line hits and the valid ways with its missing line's
+  //     partial tag (the victim choice); any tag write after the check (fill tag, victim / snoop invalidation, INVD
+  //     sweep) voids it.  E then requests the fill without re-reading (L_WAIT -> L_FW), 3 cycles per fill.
+  wire tag_wr = tag_we;
+  logic xm_v;
+  always_ff @(posedge clk) begin
+    if (rst || flush_e) xm_v <= 1'b0;
+    // (M4: M checks lin's line alone: a load within it)
+    else if (m_adv) xm_v <= mrd && !dsaved && !rx && cached && m_pok && !m_xline && !e_st_xp && !fbad && !h_m && !tag_wr;
+    else if (tag_wr) xm_v <= 1'b0;
+    if (m_adv) xm_pv <= mpv;
+  end
+  assign x_mcl = xm_v;
+  assign x_mhb = 4'h0;              // (the load's line missed: no byte hit)
+  // (b) the words of the line being filled written so far (registered: a word written in the read's own cycle is not
+  //     counted, the RAM's mixed-port read-during-write).  A late load whose line is being filled hits the fill's way
+  //     for the words it needs (fj_lo / fj_hi in the tag check, x_hit / x_hb / xq_*); in L_FW it re-reads as soon as
+  //     they are written (x_frdy) instead of waiting for the end of the fill.  No store reaches the line during the fill
+  //     (x_fsame), the older ones were drained before it was requested; a snoop of the line voids it.
+  localparam int LW = `LINE_B / 4;
+  logic [LW-1:0] fwr;
+  always_ff @(posedge clk)
+    if (!filling) fwr <= '0;
+    else if (fill_we) begin
+      fwr[{fill_row[LB-4:0], 1'b0}] <= fwr[{fill_row[LB-4:0], 1'b0}] || fill_hm[0];
+      fwr[{fill_row[LB-4:0], 1'b1}] <= fwr[{fill_row[LB-4:0], 1'b1}] || fill_hm[1];
+    end
+  wire fj_ok = ER && filling && !fvi && !fsn && !fsn_now;
+  wire fj_l0 = x_lin[31:LB] == fl[31:LB];
+  wire fj_l1 = x_lin4[31:LB] == fl[31:LB];
+  always_comb begin
+    fj_lo = fj_ok && fj_l0 && fwr[x_lin[LB-1:2]] && (!x_two || !fj_l1 || fwr[x_lin4[LB-1:2]]);
+    fj_hi = fj_ok && fj_l1 && fwr[x_lin4[LB-1:2]];
+  end
+  assign x_frdy = xh_lo ? fj_hi : fj_lo;
+`ifdef SIM
+  always_ff @(posedge clk)
+    if (!rst && x_skip && !xm_v) $fatal(1, "mem: M3 skip without a valid M check");
+  // the joined bytes (late port data the cycle after the tag check) are what the fill wrote
+  logic [31:0] fsh [LW];
+  logic        fj_q, fjl_q, fjh_q;
+  wire  [3:0]  xs_bm = szm(x_sz);
+  always_ff @(posedge clk) begin
+    if (filling && fill_we) begin
+      if (fill_hm[0]) fsh[{fill_row[LB-4:0], 1'b0}] <= fill_data[31:0];
+      if (fill_hm[1]) fsh[{fill_row[LB-4:0], 1'b1}] <= fill_data[63:32];
+    end
+    fj_q <= !rst && rx && x_act && x_tb && (e_thi ? fj_hi : fj_lo); fjl_q <= fj_lo && !e_thi; fjh_q <= fj_hi && e_thi;
+    if (fj_q)
+      for (int k = 0; k < 4; k++) begin
+        logic [LB-1:0] o;
+        o = x_lin[LB-1:0] + LB'(k);
+        if (xs_bm[k] && (x_xl[k] ? fjh_q : fjl_q) && x_data[k*8 +: 8] != fsh[o[LB-1:2]][o[1:0]*8 +: 8])
+          $fatal(1, "mem: joined fill byte %0d differs (%08x)", k, x_lin);
+      end
+  end
+`endif
 `ifdef SIM
   // a line is never filled while present (two ways would hold it)
   always_ff @(posedge clk)
-    if (!rst && st == S_RUN && x_fill && |hv(mline, 1)) $fatal(1, "mem: fill of a line already present (%08x)", {mline, 2'b00});
+    if (!rst && st == S_RUN && x_fill && |hv(mline)) $fatal(1, "mem: fill of a line already present (%08x)", {mline, 2'b00});
+  // (M4: the E port reads the missing line's set as E asks for the fill: its valid ways, the victim)
+  always_ff @(posedge clk)
+    if (!rst && st == S_RUN && x_fill && (te_rv != lset(mline) || e_thi != xh_lo)) $fatal(1, "mem: E port row is not the missing line's (%08x)", {mline, 2'b00});
   always_ff @(posedge clk)
     if (!rst && pfl && x_fill) $fatal(1, "mem: prefetch lookup while E requests a fill");
 `endif
 
   always_ff @(posedge clk) begin
     // PLRU update: the filled way, else the way a load hit in M
-    pu_v   <= !rst && (ftag || (m_valid && mrd && h_lo && !rx && !m_rp));
+    pu_v   <= !rst && (ftag || (m_valid && mrd && h_m && !rx && !m_rp));
     pu_set <= (st == S_FILLTAG) ? fl[WAYB-1:LB] : m_lin[WAYB-1:LB];
-    pu_way <= (st == S_FILLTAG) ? fw : wenc(hv_lo);
+    pu_way <= (st == S_FILLTAG) ? fw : wenc(mhv);
     if (rst) begin
 `ifdef SIM
       st <= S_RUN;
@@ -734,7 +870,7 @@ module tetrium_mem #(
           init_cnt <= init_cnt + 1'b1;
           if (&init_cnt) st <= S_RUN;
         end
-        S_RUN: if (x_fill || (pfl && !ia_pend && !x_cd && !(|xhv_lo))) begin
+        S_RUN: if (x_fill || (pfl && !ia_pend && !x_cd && !xh0)) begin
           st  <= S_FILL;
           fl  <= mline[31:4];
           fcw <= mline[6:2];

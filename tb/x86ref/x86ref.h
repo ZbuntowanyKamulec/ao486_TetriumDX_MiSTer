@@ -101,6 +101,7 @@ void     ref_set_sys(uint32_t cr0v, uint32_t cr2v, uint32_t cr3v, uint32_t gdtb,
                      uint32_t idtb, uint32_t idtl);
 /* overwrite the EFLAGS bits selected by mask (testbench: undefined flags) */
 void     ref_set_flags(uint32_t mask, uint32_t val);
+void     ref_set_gpr(int r, uint32_t val);
 
 /* execute one instruction (a REP string instruction runs to completion).
    returns REF_STEP_* flags */

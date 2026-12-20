@@ -2,9 +2,9 @@
 # Copyright (C) 2026 ZbuntowanyKamulec
 # A20 gate changes with NO jump after the OUT (pm11 always jumps): the load or store right
 # behind OUT 92h must already see the new A20M#, in real mode (the AGU's linear address) and
-# with paging (the data micro-TLB holds A20-masked translations: one filled before the OUT
+# with paging (the D-TLB holds A20-masked translations: one filled before the OUT
 # must not be used after it).  Variants: a load, a store, a NOP in between, a page not yet
-# in the micro-TLB (a walk), enable and disable.
+# in the D-TLB (a walk), enable and disable.
 # Results go to the log (compared store by store in lockstep).
 .intel_syntax noprefix
 .macro desc base, limit, acc, fl
@@ -135,9 +135,9 @@ pm32:
     mov  dword ptr fs:[0x41100], 0x88888888         # 040100
     mov  dword ptr fs:[0x42100], 0xAAAAAAAA         # 142100
     mov  dword ptr fs:[0x43100], 0xBBBBBBBB         # 042100
-    mov  eax, fs:[0x40100]                          # micro-TLB: 40000 -> 140000
+    mov  eax, fs:[0x40100]                          # D-TLB: 40000 -> 140000
     logr eax
-    # ---- the access right after the OUT, through the micro-TLB filled before it
+    # ---- the access right after the OUT, through the D-TLB filled before it
     mov  al, 0
     out  0x92, al
     mov  eax, fs:[0x40100]                          # 040100: 88888888
@@ -158,7 +158,7 @@ pm32:
     logr eax
     mov  al, 0
     out  0x92, al
-    mov  eax, fs:[0x42100]                          # a page not in the micro-TLB: 042100
+    mov  eax, fs:[0x42100]                          # a page not in the D-TLB: 042100
     logr eax
     mov  al, 2
     out  0x92, al

@@ -62,33 +62,28 @@
 `ifndef HAS_CPUID
 `define HAS_CPUID 1
 `endif
-// data micro-TLB in front of the TLB (A2 lookup): 2^UT_SB sets (linear[12 +: UT_SB], UT_SB <= 4) x
-// UT_WAYS ways (1, 2 or 4; at most 16 entries, except 16 x 2: the way picked by a micro-tag,
-// linear[19:16], ahead of the full compare: tetrium_agu.sv);
-// UT_SB 0: fully associative
-`ifndef UT_SB
-`define UT_SB 4
+// D-TLB (data; checked in A2, in front of the L2 TLB): 2^DTLB_SB sets (linear[12 +: DTLB_SB],
+// DTLB_SB <= 4) x DTLB_WAYS ways (1, 2 or 4; at most 16 entries, except 16 x 2: the way picked by
+// a micro-tag, linear[19:16], ahead of the full compare: tetrium_agu.sv);
+// DTLB_SB 0: fully associative
+`ifndef DTLB_SB
+`define DTLB_SB 4
 `endif
-`ifndef UT_WAYS
-`define UT_WAYS 2
+`ifndef DTLB_WAYS
+`define DTLB_WAYS 2
 `endif
 // (16 x 2 only: the secondary (store) address reads way 0 only)
-`ifndef UT_SEC0
-`define UT_SEC0 1
+`ifndef DTLB_SEC0
+`define DTLB_SEC0 1
 `endif
-// fetch micro-TLB: 2^FUT_SB entries (FUT_SB >= 1) direct-mapped by linear[12 +: FUT_SB],
-// LUT RAM; a fetch from a page it holds needs no TLB lookup
-`ifndef FUT_SB
-`define FUT_SB 4
+// I-TLB (fetch): 2^ITLB_SB entries (ITLB_SB >= 1) direct-mapped by linear[12 +: ITLB_SB], LUT RAM
+`ifndef ITLB_SB
+`define ITLB_SB 4
 `endif
-// L2 TLB behind the TLB, looked up by the walker: 2^L2TLB_AB entries in all (0: none) in
-// L2TLB_WAYS ways (1, 2 or 4), one block RAM each (Cyclone V: 1024 entries in 4 ways =
-// 4 M10K, the same as direct-mapped)
+// L2 TLB behind both (the TLB the test registers TR6 / TR7 work on): 2^L2TLB_AB entries in
+// 4 ways, one block RAM per way (Cyclone V: up to 1024 entries = 4 M10K; L2TLB_AB >= 3)
 `ifndef L2TLB_AB
 `define L2TLB_AB 10
-`endif
-`ifndef L2TLB_WAYS
-`define L2TLB_WAYS 4
 `endif
 `ifndef BUS_DW
 `define BUS_DW 64          // default Wishbone data width (16, 32, 64, 128)

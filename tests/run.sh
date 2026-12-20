@@ -13,7 +13,7 @@
 #             test386  test386.asm in lockstep (one simulation, ~25 min: runs alongside the others)
 #             pm       protected-mode / paging directed tests (tests/pm)
 #             lock     benchmarks and directed real-mode programs in lockstep
-#             irq      interrupt regression          smc   self-modifying code
+#             irq      interrupt regression          smc   self-modifying code (directed, random)
 #             dma      DMA snoop test                cbench  C benchmarks (self-checking)
 #             hwcheck  the hwcheck machine test under the lockstep testbench
 #             rand     random programs in lockstep, every mode (tests/rlock.sh)
@@ -91,6 +91,7 @@ RMODES=(
   "rlpmdr3|PM=1 D32=1 R3=1" "rlpmdr3irq|PM=1 D32=1 R3=1 IRQ=1"
   "rlpmring1|PM=1 RING=1" "rlpmring2irq|PM=1 RING=2 IRQ=1"
   "rlpg|PG=1" "rlpgirq|PG=1 IRQ=1" "rlpgd|PG=1 D32=1" "rlpgdirq|PG=1 D32=1 IRQ=1" "rlpgdnmi|PG=1 D32=1 NMI=1"
+  "rlpgdirqsn|PG=1 D32=1 IRQ=1 DMANOISE=11"
   "rlpgr3|PG=1 R3=1" "rlpgr3irq|PG=1 R3=1 IRQ=1" "rlpgr3irqnmi|PG=1 R3=1 IRQ=1 NMI=1"
   "rlpgdr3|PG=1 D32=1 R3=1" "rlpgdr3irq|PG=1 D32=1 R3=1 IRQ=1"
   "rlpgring1d32|PG=1 RING=1 D32=1" "rlpgring1nmi|PG=1 RING=1 NMI=1" "rlpgring2|PG=1 RING=2"
@@ -98,7 +99,7 @@ RMODES=(
   "rlpgv86|PG=1 V86=1" "rlpgv86irq|PG=1 V86=1 IRQ=1" "rlpgv86nmi|PG=1 V86=1 NMI=1" "rlpgv86irqnmi|PG=1 V86=1 IRQ=1 NMI=1"
 )
 # quick: one mode per area
-RQUICK="rl rlv86irq rlpmdr3irq rlpmring2irq rlpgdirq rlpgr3irqnmi rlpgv86irqnmi"
+RQUICK="rl rlv86irq rlpmdr3irq rlpmring2irq rlpgdirq rlpgdirqsn rlpgr3irqnmi rlpgv86irqnmi"
 # random sets of one simulator: run_rand <sim> <dir> <nprog> <mode names>; prints "ok tot fails"
 run_rand() {
   local sim=$1 d=$2 n=$3; shift 3
@@ -141,7 +142,7 @@ suite_pm() {
 }
 suite_lock()   { tests/lock.sh "$JOBS" > "$OUT/lock.log" 2>&1; local a; a=$(grep -oE "OK: [0-9]+ / [0-9]+" "$OUT/lock.log" | grep -oE "[0-9]+"); a=($a); echo "$(ratio ${a[0]:-} ${a[1]:-})|lockstep ${a[0]:-?} / ${a[1]:-?}"; }
 suite_irq()    { tests/irq.sh > "$OUT/irq.log" 2>&1; local a; a=($(grep -oE "OK: [0-9]+ / [0-9]+" "$OUT/irq.log" | grep -oE "[0-9]+")); echo "$(ratio ${a[0]:-} ${a[1]:-})|${a[0]:-?} / ${a[1]:-?} runs"; }
-suite_smc()    { tests/smc.sh > "$OUT/smc.log" 2>&1; local a; a=($(grep -oE "OK: [0-9]+ / [0-9]+" "$OUT/smc.log" | grep -oE "[0-9]+")); echo "$(ratio ${a[0]:-} ${a[1]:-})|${a[0]:-?} / ${a[1]:-?} runs"; }
+suite_smc()    { local ns=12; [ $PRESET = full ] && ns=64; NOFPU=${FPUMK:+1} SMCD=$OUT/smc tests/smc.sh $ns "$JOBS" > "$OUT/smc.log" 2>&1; local a; a=($(grep -oE "OK: [0-9]+ / [0-9]+" "$OUT/smc.log" | grep -oE "[0-9]+")); echo "$(ratio ${a[0]:-} ${a[1]:-})|${a[0]:-?} / ${a[1]:-?} runs"; }
 suite_cbench() { tests/cbench.sh > "$OUT/cbench.log" 2>&1; local a; a=($(grep -oE "OK: [0-9]+ / [0-9]+" "$OUT/cbench.log" | grep -oE "[0-9]+")); echo "$(ratio ${a[0]:-} ${a[1]:-})|${a[0]:-?} / ${a[1]:-?} programs"; }
 suite_dma() {
   local ns=4; [ $PRESET = full ] && ns=8
@@ -181,11 +182,12 @@ suite_probe() {
 }
 # build variants: name, defines, pm tests left out (the default build is the main one)
 # (pm32 / pm33 run CPUID in every mode as one of the instruction forms covered)
+# (pm10: TR6 / TR7 on the L2 TLB's 256 sets, as the model has them: L2TLB_AB = 10 only)
 CONFIGS=(
   "w16|BUS_DW=16 LINE_B=32" "w32|BUS_DW=32 LINE_B=64" "w128|BUS_DW=128" "nocpuid|HAS_CPUID=0|pm32 pm33"
   "csm|IC_KB=4 IC_WAYS=1 DC_KB=8 DC_WAYS=2 LINE_B=16" "cmix|IC_KB=8 IC_WAYS=2 DC_KB=4 DC_WAYS=1"
-  "tfa|UT_SB=0 UT_WAYS=4 FUT_SB=1 L2TLB_AB=0" "tmid|UT_SB=2 UT_WAYS=2 FUT_SB=2 L2TLB_AB=8 L2TLB_WAYS=2"
-  "t16x1|UT_WAYS=1" "t16x2|UT_SEC0=0"
+  "tfa|DTLB_SB=0 DTLB_WAYS=4 ITLB_SB=1 L2TLB_AB=4|pm10" "tmid|DTLB_SB=2 DTLB_WAYS=2 ITLB_SB=2 L2TLB_AB=8|pm10"
+  "t16x1|DTLB_WAYS=1" "t16x2|DTLB_SEC0=0"
   "w16csm|BUS_DW=16 LINE_B=16 DC_WAYS=1 DC_KB=4"
   "l32|BUS_DW=32 LINE_B=32 DC_KB=16 DC_WAYS=4 DC_CWF=0 DC_ER=0" "nostf|DC_STF=0"
 )

@@ -378,6 +378,11 @@ ref_set_sys(uint32_t cr0v, uint32_t cr2v, uint32_t cr3v, uint32_t gdtb, uint32_t
 }
 
 void
+ref_set_gpr(int r, uint32_t val)
+{
+    cpu_state.regs[r & 7].l = val;
+}
+void
 ref_set_flags(uint32_t mask, uint32_t val)
 {
     uint32_t f;
