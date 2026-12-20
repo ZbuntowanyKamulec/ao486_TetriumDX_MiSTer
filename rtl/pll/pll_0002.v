@@ -97,7 +97,7 @@ module  pll_0002(
 		.phase_shift17("0 ps"),
 		.duty_cycle17(50),
 		.pll_type("Cyclone V"),
-		.pll_subtype("Reconfigurable"),
+		.pll_subtype("General"),
 		.m_cnt_hi_div(9),
 		.m_cnt_lo_div(9),
 		.n_cnt_hi_div(256),

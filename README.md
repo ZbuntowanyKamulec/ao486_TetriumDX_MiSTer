@@ -35,11 +35,11 @@ MiSTer. Perf gain: stable build vs ao486, the OC build in brackets.
 
 | Program | ao486 (90 MHz) | TetriumDX (75 MHz) | TetriumDX OC (90 MHz) | Perf gain (OC) |
 |---|---|---|---|---|
-| 3DBench 1.0c | 43.6 FPS | 110.2 FPS | 132.0 FPS | 2.5× (3.0×) |
-| PC Player Benchmark, 320×200 | 10.7 FPS | 22.2 FPS | 26.4 FPS | 2.1× (2.5×) |
-| Doom 1.9, `-timedemo demo3`, max settings | 20.92 FPS | 46.71 FPS | 55.45 FPS | 2.2× (2.7×) |
+| 3DBench 1.0c | 43.6 FPS | 110.7 FPS | 132.6 FPS | 2.5× (3.0×) |
+| PC Player Benchmark, 320×200 | 10.7 FPS | 22.6 FPS | 26.9 FPS | 2.1× (2.5×) |
+| Doom 1.9, `-timedemo demo3`, max settings | 20.92 FPS | 50.57 FPS | 60.14 FPS | 2.4× (2.9×) |
 | Duke Nukem 3D, 320×200, high | 16 FPS | 36 FPS | 45 FPS | 2.3× (2.8×) |
-| Quake 1.06, timedemo, 320×200 | - | 16.2 FPS | 19.4 FPS | – |
+| Quake 1.06, timedemo, 320×200 | - | 16.5 FPS | 19.7 FPS | – |
 | System Information (Norton Utilities), CPU speed index | 69.0 | 324.0 | 388.8 | 4.7× (5.6×) |
 | CPU-Z 1.04 Vintage Edition, Windows 98 SE: integer (Pentium 75: 98.0) | 35.4 | 110.3 | 133.7 | 3.1× (3.8×) |
 | CPU-Z 1.04 Vintage Edition, Windows 98 SE: FPU (Pentium 75: 425.0) | - | 325.1 | 391.3 | – |
@@ -64,28 +64,31 @@ too, it's an ao486 issue: report it to [ao486_MiSTer](https://github.com/MiSTer-
 - `sim/tetrium`: Verilator simulation of the whole system.
 - The CPU runs on its own clock, twice the system clock (`clk_cpu`, PLL output 3, edges aligned
   with `clk_sys`, PLL output 0): 75 / 37.5 MHz.
+- The PLL's clocks are fixed (no reconfiguration): CPU Clock divides the CPU clock with a clock
+  enable, and `rtl/common/clk_switch.v` switches COM1 between 1.844 MHz (up to 115200 baud) and
+  50 MHz (Turbo 115200).
 - The OC build differs only in those two PLL outputs (`rtl/pll/pll_0002.v`: c0 hi/lo 10/10,
-  45 MHz; c3 hi/lo 5/5, 90 MHz) and the clock tables and CPU Clock names in `ao486.sv`
-  (45000000, `'h00A0A`). Release builds: seed 1 (`ao486.qsf`) for the stable build, seed 7
-  for the OC build.
+  45 MHz; c3 hi/lo 5/5, 90 MHz) and the system clock rate (`cur_rate`, 45000000) and CPU Clock
+  names in `ao486.sv`. Release builds: seed 6 (`ao486.qsf`) for the stable build, seed 1 for the
+  OC build.
 
 Build with Quartus 17.0, see "Building core" below.
 
 ## FPGA resources
 
-Stable release build (DE10-Nano, Cyclone V 5CSEBA6, Quartus 17.0, seed 1). All clocks meet
-timing: worst setup slack +0.026 ns (HDMI), +0.278 ns on the 75 MHz CPU clock.
+Stable release build (DE10-Nano, Cyclone V 5CSEBA6, Quartus 17.0, seed 6). All clocks meet
+timing: worst setup slack +0.061 ns (HDMI), +0.803 ns on the 75 MHz CPU clock.
 
 | | Whole core | TetriumDX CPU | of which the FPU |
 |---|---|---|---|
-| Logic (ALMs) | 37,554 / 41,910 (90%) | 19,503 | 3,546 |
-| Registers | 38,300 | 14,028 | 2,123 |
+| Logic (ALMs) | 34,556 / 41,910 (82%) | 17,177 | 3,432 |
+| Registers | 36,905 | 12,983 | 1,849 |
 | RAM blocks (M10K) | 519 / 553 (94%) | 131 | 16 |
 | DSP blocks | 50 / 112 (45%) | 12 | 9 |
 
 The CPU column includes its caches, TLBs, microcode ROMs, the FPU and the bus bridge;
-`ram_direct` (170 ALMs, no RAM blocks) is part of the system. The OC build (seed 7) uses
-38,698 ALMs.
+`ram_direct` (177 ALMs, no RAM blocks) is part of the system. The OC build (seed 1) uses
+35,814 ALMs.
 
 ## Credits and license
 

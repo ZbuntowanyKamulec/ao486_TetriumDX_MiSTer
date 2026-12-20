@@ -7,7 +7,7 @@
 //      scoreboard for the GPR / CS / DF / T0 sources
 //  A2: linear address = segment base + offset, D-cache row address (into the BRAM),
 //      secondary (store) address, the limit / rights descriptors of both accesses
-//      (compared in M), data micro-TLB lookup; segment interlock
+//      (compared in M), D-TLB lookup; segment interlock
 //  A1 register view: the A-copy plus the E write being applied this cycle and the
 //  A-executed result of the previous uop (no wait for the A-copy write), plus the
 //  data of a plain load in E once it is final (load -> address: 2 stall cycles)
@@ -29,6 +29,7 @@ module tetrium_agu #(
     // from decode
     input  logic        a_vld_eff,
     input  logic        a_last,
+    input  logic        a_bad,         // no uop: refetch from c_ip_start, drop the BTB entry before c_ip_nx (decode)
     input  logic [AF_BITS-1:0] a_af,
     input  logic [45:0] a_sel,
     input  logic [UW_BITS-1:0] a_uw,
@@ -59,6 +60,7 @@ module tetrium_agu #(
     input  logic        hold_m,
     output logic        hold_a,
     input  logic        hold_m_d,     // copy of hold_m (decode's hold only)
+    input  logic        hold_e_d,     // exec's copy of hold_e (the B-stage hold below, as decode's copy)
     output logic        hold_a_d,     // copies of hold_a for decode: its A registers / ROM ...
     output logic        hold_a_l,     // ... and D1 (IR capture, position / prefix state)
     input  logic        a20m,          // force linear address bit 20 to 0
@@ -101,6 +103,7 @@ module tetrium_agu #(
     input  logic [7:0]  e_byp_m,        // plain load in E: its GPR
     input  logic        e_byp_ok,       // ... with final data
     input  logic        e_byp_32,
+    input  logic        e_byp_8,        // ... a byte load (AL CL DL BL: the low lane only)
     input  logic [31:0] e_byp_d,
     // combinational address for the D-cache BRAM
     output logic [9:0]  ac_row,        // D-cache rows (odd-word bank: lin, even-word bank: lin + 4)
@@ -135,7 +138,7 @@ module tetrium_agu #(
     output logic [31:2] m_lin4,        // word address of the next word (lin + 4)
     // D-cache tag sets per line-parity bank: the set of whichever of the two lines (lin,
     // lin + 4) has that parity (registered here: the tag LUTRAM address comes from a register)
-    output logic [$clog2(`DC_KB * 1024 / `DC_WAYS) - $clog2(`LINE_B) - 2:0] m_tset0, m_tset1,
+    output logic [$clog2(`DC_KB * 1024 / `DC_WAYS) - $clog2(`LINE_B) - 1:0] m_tset0, m_tset1,
     output logic [31:0] m_off,         // effective address (offset), for LEA
     output logic [31:0] m_slin,        // secondary (store) address
     output logic [31:2] m_slin4,
@@ -156,38 +159,38 @@ module tetrium_agu #(
     output logic [15:0] m_dmask,
     output logic [7:0]  m_ldm,         // plain 16/32-bit load into this GPR (one-hot)
     output logic        m_ld32,
+    output logic        m_ld8,
     output logic        m_ldt0,        // plain load into T0
     output logic [1:0]  m_amis,        // {secondary, primary} access misaligned (#AC if enabled, decided in E)
     output logic [2:0]  m_xc,          // exception of the uop: 0 none, 1 #UD, 2 #GP, 3 #SS (combinational in M)
     output logic        m_xs,          // ... found only on the secondary (store) address
-    // paging: data micro-TLB (MMU) checked in A2; M replays a miss through the TLB
+    // paging: D-TLB (MMU) checked in A2; M replays a miss through the L2 TLB
     input  logic        pg,            // CR0.PG (and PE)
     input  logic        wp,            // CR0.WP
     input  logic [1:0]  e_cpl,
-    input  logic [(1<<`UT_SB)*`UT_WAYS-1:0]    ut_v,   // data micro-TLB (MMU), [set * UT_WAYS + way]
-    input  logic [(1<<`UT_SB)*`UT_WAYS*42-1:0] ut_e,
-    input  logic        ut_we,         // micro-TLB entry write (its LUT RAM copies here: 16 x 1)
-    input  logic [4:0]  ut_wa,         //   entry index [set * UT_WAYS + way]
-    input  logic [41:0] ut_wd,
-    input  logic [(1<<`UT_SB)*`UT_WAYS*3-1:0]  ut_lo,
-    input  logic [(1<<`UT_SB)*`UT_WAYS*2-1:0]  ut_w,
-    output logic [1:0]  ut_tv,         // its hits used (uop leaving M): {secondary, primary}
-    output logic [9:0]  ut_tsw,        //   entry index each
-    output logic [31:12] dl_a,         // TLB D port (M replay)
-    input  logic        dl_gnt,        // the TLB read port is the replay's this cycle
+    input  logic [(1<<`DTLB_SB)*`DTLB_WAYS-1:0]    dt_v,   // D-TLB (MMU), [set * DTLB_WAYS + way]
+    input  logic [(1<<`DTLB_SB)*`DTLB_WAYS*42-1:0] dt_e,
+    input  logic        dt_we,         // D-TLB entry write (its LUT RAM copies here: 16 x 1)
+    input  logic [4:0]  dt_wa,         //   entry index [set * DTLB_WAYS + way]
+    input  logic [41:0] dt_wd,
+    input  logic [(1<<`DTLB_SB)*`DTLB_WAYS*3-1:0]  dt_lo,
+    output logic [1:0]  dt_tv,         // its hits used (uop leaving M): {secondary, primary}
+    output logic [9:0]  dt_tsw,        //   entry index each
+    output logic [31:12] dl_a,         // L2 TLB D port (M replay): the page and its request, held until
+    output logic        dl_req,
+    input  logic        dl_gnt,        //   the result's cycle
     input  logic        dl_hit,
-    input  logic [41:0] dl_e,
-    output logic        dl_user,       // rights of the replayed access (checked per TLB way)
+    input  logic [24:0] dl_e,
+    input  logic        l2_clr,        // the L2 TLB is being cleared: MOV TRn waits in M
+    output logic        dl_user,       // rights of the replayed access (checked per L2 TLB way)
     output logic        dl_wr,
     input  logic        dl_okp,
     input  logic        dl_okw,
-    output logic        m_rp,          // M replays a micro-TLB miss this cycle (M holds)
+    output logic        m_rp,          // M replays a D-TLB miss this cycle (M holds)
     input  logic        x_act,         // E's late port has the D-cache read port this cycle
-    output logic        mlp_p_ld,      // load the micro-TLB from the replay lookup (primary / secondary)
+    output logic        mlp_p_ld,      // load the D-TLB from the replay lookup (primary / secondary)
     output logic        mlp_s_ld,
     output logic [31:12] mlp_vpn,
-    output logic [2:0]  lt_v,          // LRU touches of micro-TLB hits {-, secondary, primary}
-    output logic [14:0] lt_sw,
     output logic [31:12] m_pppn,       // physical page of the primary / secondary access
     output logic        m_pok,         //   usable: rights (and D for a write) checked
     output logic        m_ppcd,
@@ -258,7 +261,7 @@ module tetrium_agu #(
       if (ewh1[3*i+2]) gb[i][31:16] = ewv1[31:16];
     end
     for (int i = 0; i < 8; i++)
-      ga[i] = !e_byp_m[i] ? gb[i] : e_byp_32 ? e_byp_d : {gb[i][31:16], e_byp_d[15:0]};
+      ga[i] = !e_byp_m[i] ? gb[i] : e_byp_32 ? e_byp_d : e_byp_8 ? {gb[i][31:8], e_byp_d[7:0]} : {gb[i][31:16], e_byp_d[15:0]};
   end
 
   // ---------------------------------------------------------------- fields
@@ -390,7 +393,7 @@ module tetrium_agu #(
       else if (h1[0]) r[7:0] = ewv1[7:0];
       else if (h0[0]) r[7:0] = ewv0[7:0];
       if (hx)         r[15:8] = aexp_val[15:8];
-      else if (hl)    r[15:8] = e_byp_d[15:8];
+      else if (hl && !e_byp_8) r[15:8] = e_byp_d[15:8];
       else if (h1[1]) r[15:8] = ewv1[15:8];
       else if (h0[1]) r[15:8] = ewv0[15:8];
       if (hx && aexp_d32)      r[31:16] = aexp_val[31:16];
@@ -440,8 +443,11 @@ module tetrium_agu #(
   // secondary address of DSCA is its access byte
   wire [15:0] dsc_sel = (amode == AM_DSCI) ? c_imm[15:0] : (amode == AM_DSCT) ? t0v[15:0] : rsel[0][15:0];
   wire        dsc_ti  = dsc_sel[2];
+  // (E)SP - size (push) or + size (+ imm16: RET n) (pop): one three-input sum (- size = ~size + 1)
+  wire [31:0] sp_s32 = ga[4] + (s_push ? ~{29'd0, szb} : {29'd0, szb}) +
+                       (s_push ? 32'd1 : (amode == AM_POPN) ? {16'h0, c_imm[15:0]} : 32'h0);
   // (E)SP - size at the stack address size (16 bit: the upper half is kept)
-  wire [31:0] sp_d32 = ga[4] - {29'd0, szb};
+  wire [31:0] sp_d32 = sp_s32;
   wire [31:0] sp_dec = st32 ? sp_d32 : {ga[4][31:16], sp_d32[15:0]};
   wire [31:0] soff   = s_dsca ? {16'h0, dsc_sel[15:3], 3'b101} :
                        s_push ? (st32 ? sp_d32 : {16'h0, sp_d32[15:0]}) : (c_as32 ? ga[7] : {16'h0, ga[7][15:0]});
@@ -462,32 +468,32 @@ module tetrium_agu #(
                        ((amode == AM_EA) || (amode == AM_EA2) || (amode == AM_EA3) || (amode == AM_TA) || (amode == AM_TAH) || (amode == AM_TAS) || is_stk ||
                         (amode == AM_SI) || (amode == AM_DI));
   logic        q_pchk, q_pss, q_schk, q_sss, q_ud;     // (M stage, from mp)
-  logic [31:0] q_soff;
-  // per access, registered in A2: compare value, expand-down, B, limit < n, high-end check, rights fault
-  // (a flat vector: Quartus 17 fails on struct-typed function arguments)
-  // (LC_N: the access size - 1, the alignment checked (an x87 operand's: esc_al, 2 = qword); LC_NX: the extent checked, size - 1 of the
-  //  whole operand for an x87 ESC memory form's EA uop (up to 107: FNSAVE), else LC_N)
-  localparam int LC_X = 0, LC_N = 32, LC_RF = 34, LC_LT = 35, LC_BIG = 36, LC_ED = 37, LC_NX = 38, LC_W = 38 + NXW;
-  logic [LC_W-1:0] q_pl, q_sl;
+  // the limit / rights fault of each access, found in A2 (lfa) and registered
+  // (the extent checked: size - 1 of the whole operand for an x87 ESC memory form's EA uop (up to 107: FNSAVE), else of the access)
+  // per access, registered in A2: {rights fault, expand-down, fault if expand-up, fault if expand-down}; M combines them (one LUT)
+  logic [3:0]  q_pf, q_sf;
+  logic [1:0]  q_pn, q_sn;     // the alignment checked: the access size - 1, an x87 operand's (esc_al, 2 = qword)
   // (o + n beyond FFFF / FFFFFFFF, n < 2^NXW)
   function automatic logic hiend(input logic [31:0] o, input logic [NXW-1:0] n, input logic b);
     return b ? ((&o[31:NXW]) && ({1'b0, o[NXW-1:0]} + {1'b0, n} > {1'b0, {NXW{1'b1}}}))
              : ((o[31:16] != 16'h0) || ((&o[15:NXW]) && ({1'b0, o[NXW-1:0]} + {1'b0, n} > {1'b0, {NXW{1'b1}}})));
   endfunction
-  function automatic logic lflt(input logic [31:0] o, input logic [LC_W-1:0] c);
-    logic gt;
-    gt = (o > c[LC_X +: 32]);
-    return c[LC_RF] || (c[LC_ED] ? (!gt || hiend(o, c[LC_NX +: NXW], c[LC_BIG])) : (gt || c[LC_LT]));
-  endfunction
-  wire        cflt   = !m_inj && ({1'b0, m_ip_next} > cs_lim1);
-  wire        pflt   = q_pchk && lflt(m_off, q_pl);
-  wire        sflt   = q_schk && lflt(q_soff, q_sl);
+  // CS limit (instruction end): compared in A2 with the limit's next state and registered (A8); a CS write landing while the
+  // uop is held in M re-evaluates it.  The compare in M was 5 levels into m_xc -> exec (fsel, mcw, ldwait).  A CS write
+  // in flight that younger uops live through is a real-mode / V86 one (limit FFFF: next state 1_0000, a test of the
+  // upper bits) or a protected-mode one that keeps CS (E redirects otherwise): its limit is taken as unchanged (no adder
+  // into the compare; differs from the M compare only if the descriptor was edited and reloaded with the same selector,
+  // where the M compare also used the old limit for the uops right behind)
+  logic        q_cf;
+  wire        cflt   = q_cf;
+  wire        pflt   = q_pchk && (q_pf[3] || (q_pf[2] ? q_pf[0] : q_pf[1]));
+  wire        sflt   = q_schk && (q_sf[3] || (q_sf[2] ? q_sf[0] : q_sf[1]));
   // alignment (#AC): a word not at an even, a dword not at a multiple-of-4, an x87 m64 / m80 not at a
   // multiple-of-8 linear address (LC_N 1 / 3 / 2)
   function automatic logic misal(input logic [2:0] a, input logic [1:0] n);
     return (n == 2'd1) ? a[0] : (n == 2'd3) ? (a[1:0] != 2'd0) : (n == 2'd2) ? (a != 3'd0) : 1'b0;
   endfunction
-  assign m_amis = {q_schk && misal(m_slin[2:0], q_sl[LC_N +: 2]), q_pchk && !m_noacc && misal(m_lin[2:0], q_pl[LC_N +: 2])};
+  assign m_amis = {q_schk && misal(m_slin[2:0], q_sn), q_pchk && !m_noacc && misal(m_lin[2:0], q_pn)};
   assign m_xc = cflt ? 3'd2 : q_ud ? 3'd1 : pflt ? (q_pss ? 3'd3 : 3'd2) : sflt ? (q_sss ? 3'd3 : 3'd2) : 3'd0;
   // (the load of such a uop is translated first: its #PF comes before the store's fault,
   // as the 386 microcode reads before it forms the store address: MOVS, PUSH m)
@@ -508,7 +514,7 @@ module tetrium_agu #(
     logic [31:0] spi, sis, dis, cxs;
     // (E)SP + size (+ imm16: RET n) at the stack address size
     spw = 1'b0;
-    spi = ga[4] + {29'd0, szb} + ((amode == AM_POPN) ? {16'h0, c_imm[15:0]} : 32'h0);
+    spi = sp_s32;                 // (a uop that pushes takes sp_dec below)
     spv = st32 ? spi : {ga[4][31:16], spi[15:0]};
     if (amode == AM_POP || amode == AM_POPN) spw = 1'b1;
     if (s_push) begin spw = 1'b1; spv = sp_dec; end
@@ -572,7 +578,9 @@ module tetrium_agu #(
   wire [7:0] aex_src = bsel | isel[7:0] | {7'd0, isel[8]};
   wire       aex_ok  = aex && !(|(aex_src & pend_s)) && !pend_g[areg];
   logic hold_a2;
-  assign hold_a = hold_a2 || (a_vld_eff && sb_stall);
+  (* keep *) wire hold_a2m;   // (kept: one input of A1's hold, which Quartus then merges into sb_stall's last LUT as before)
+  // (A1's hold from mem's hold_m, as before (hold_a2m); the B stage's own copy, hold_a2, from exec's terms: below)
+  assign hold_a = hold_a2m || (a_vld_eff && sb_stall);
   wire adv = a_vld_eff && !hold_a;
 
   // REP exhausted: kill the iteration, it becomes a retire marker
@@ -632,12 +640,14 @@ module tetrium_agu #(
   logic        a_csv, b_setcs;
   logic [31:0] a_csb;
   wire  [31:0] csb_a  = a_csv ? a_csb : sb[1];
+  wire killrep;
   wire         setcs  = adv && !killrep && (eop == E_JFAR) && c_pt && (c_ptgt[31:16] != 16'h0);
   always_ff @(posedge clk) begin
     if (rst || flush_e) a_csv <= 1'b0;
     else if (setcs) begin a_csv <= 1'b1; a_csb <= {12'h0, c_ptgt[31:16], 4'h0}; end
   end
-  wire [31:0] brlin  = a20(csb_a + c_ip_next - 32'd1);
+  logic [31:0] brlin;
+  always_comb brlin  = a20(csb_a + c_ip_next - 32'd1);
   logic a_res, a_taken;
   always_comb begin
     a_res = 1'b0; a_taken = 1'b0;
@@ -656,7 +666,7 @@ module tetrium_agu #(
   wire        t_eq = c_os32 ? (te16 && (te_x[31:16] == te_m[30:15])) : (te16 && (c_ptgt[31:16] == 16'h0));
   wire a_misp  = a_res ? ((a_taken != c_pt) || (a_taken && !t_eq))
                        : ((abr == ABR_NONE) && c_pt && a_last);
-  wire killrep = a_repkill;
+  assign killrep = a_repkill;
 
   // ---------------------------------------------------------------- registers
   always_ff @(posedge clk) begin
@@ -664,18 +674,18 @@ module tetrium_agu #(
       ra_v  <= 1'b0;
       ba_we <= 1'b0;
     end else begin
-      ra_v  <= adv && !killrep && a_misp;
-      ba_we <= adv && !killrep && (a_res || ((abr == ABR_NONE) && c_pt && a_last));
+      ra_v  <= (adv && !killrep && a_misp) || a_bad;
+      ba_we <= (adv && !killrep && (a_res || ((abr == ABR_NONE) && c_pt && a_last))) || a_bad;
     end
     ra_csb   <= csb_a;
-    ra_ip    <= (a_res && a_taken) ? tgt : c_ip_next;
+    ra_ip    <= a_bad ? c_ip_start : (a_res && a_taken) ? tgt : c_ip_next;
     ba_lin   <= brlin;
     ba_taken <= a_taken;
-    ba_inval <= !a_res;
+    ba_inval <= !a_res || a_bad;
     ba_tgt   <= tgt;
     ba_kind  <= (abr == ABR_JMPD) ? (s_push ? 2'd1 : 2'd3) : 2'd0;   // call / jmp rel / LOOP, JCXZ
     ba_bid   <= c_bid;
-    ra_rpush <= (abr == ABR_JMPD && s_push);    // redirecting CALL rel (stack restored first)
+    ra_rpush <= (abr == ABR_JMPD && s_push) && !a_bad;    // redirecting CALL rel (stack restored first)
     ra_rip   <= c_ip_next;
   end
 
@@ -714,17 +724,19 @@ module tetrium_agu #(
     logic [1:0]  snb1;
     logic [31:0] soff;
     logic [7:0]  ldm;
-    logic        ld32, ldt0;
+    logic        ld32, ld8, ldt0;
     logic        ldtw;         // loads LDTR (LLDT, task switch): the LDT base changes
 `ifdef UCOV
     logic [ROM_AW:0] upc;
 `endif
   } ap_t;
   ap_t a1p, bp, mp;
-  // plain 16/32-bit load into a GPR (E passes the memory operand unchanged)
-  wire ldp = u_mrd && (eop == E_PASSB) && (a_uw[UW_SB_L +: UW_SB_W] == 5'(S_MEM)) && (d2 == 5'(D_NONE)) && w &&
+  // plain load into a GPR (E passes the memory operand unchanged): 16 / 32 bit, or a byte into AL CL DL BL
+  wire ldlo = (d1 == 5'(D_REG)) ? !c_modrm[5] : (d1 == 5'(D_OPR)) ? !c_op[2] : 1'b1;
+  wire ldp = u_mrd && (eop == E_PASSB) && (a_uw[UW_SB_L +: UW_SB_W] == 5'(S_MEM)) && (d2 == 5'(D_NONE)) && (w || ldlo) &&
              ((d1 == 5'(D_REG)) || (d1 == 5'(D_OPR)) || (d1 == 5'(D_ACC)));
-  wire [15:0] d1bit = dbit(d1);
+  logic [15:0] d1bit;
+  always_comb d1bit = dbit(d1);
   always_comb begin
     a1p.uw = a_uw;
     if (uskip) begin
@@ -797,6 +809,7 @@ module tetrium_agu #(
     a1p.soff     = soff;
     a1p.ldm      = (ldp && !killrep) ? d1bit[7:0] : 8'h0;
     a1p.ld32     = (sz == 2'd2);
+    a1p.ld8      = !w;
     a1p.ldtw     = (eop == E_DHI) && ((a_uw[UW_CK_L +: UW_CK_W] == 5'(CK_LDT)) || (a_uw[UW_CK_L +: UW_CK_W] == 5'(CK_TLDT)));
     a1p.ldt0     = u_mrd && (eop == E_PASSB) && (a_uw[UW_SB_L +: UW_SB_W] == 5'(S_MEM)) &&
                    (d1 == 5'(D_T0)) && (d2 == 5'(D_NONE)) && !killrep;
@@ -805,13 +818,16 @@ module tetrium_agu #(
   // A2 registers: the uop, its segment selects and interlock sources
   logic [9:0]  b_ssel;           // ES CS SS DS FS GS, GDT, LDT, IDT, TR
   logic [31:0] b_sbase, b_ssb;   // its primary / secondary segment base, selected a cycle ahead
-  logic        e_ldtw_q;         // an LDTR load left E last cycle (the LDT base is new)
+  logic        e_ldtw_q, e_ldtw_q2;   // an LDTR load left E one / two cycles ago (the LDT base is new after two)
   logic [5:0]  b_srcs;
   logic        b_spush, b_sdsc, b_dti;
   // (a descriptor access through the LDT waits for an older LDTR load in M / E)
   wire  seg_stall = b_valid && (|(b_srcs & (m_dmask_in[13:8] | e_dmask_in[13:8])) ||
-                                ((b_ssel[7] || (b_sdsc && b_dti)) && ((m_valid && mp.ldtw) || e_ldtw || e_ldtw_q)));
-  assign hold_a2 = hold_m || seg_stall;
+                                ((b_ssel[7] || (b_sdsc && b_dti)) && ((m_valid && mp.ldtw) || e_ldtw || e_ldtw_q || e_ldtw_q2)));
+  // (from exec's hold terms directly, one LUT after them as decode's copy, not through mem's hold_m:
+  //  exec tblock -> hold_e -> mem hold_m -> hold_a2 -> B-stage registers was the agu end of the hold chain)
+  assign hold_a2 = (hold_e_d && (m_valid || x_act)) || m_rp || seg_stall;
+  assign hold_a2m = hold_m || seg_stall;
   // decode's copies of hold_a, off hold_a2's B-stage enables (fo 585)
   (* keep = "true" *) wire hold_a_dk = hold_m_d || seg_stall || (a_vld_eff && sb_stall);
   (* keep = "true" *) wire hold_a_lk = hold_m_d || seg_stall || (a_vld_eff && sb_stall);
@@ -819,7 +835,7 @@ module tetrium_agu #(
   assign hold_a_l = hold_a_lk;
 `ifdef SIM
   always_ff @(posedge clk)
-    if (!rst && (hold_a_d != hold_a || hold_a_l != hold_a || hold_m_d != hold_m))
+    if (!rst && (hold_a_d != hold_a || hold_a_l != hold_a || hold_m_d != hold_m || hold_a2 != hold_a2m))
       $fatal(1, "agu: decode's hold copies differ");
 `endif
   wire  b_adv = b_valid && !hold_a2;
@@ -867,52 +883,58 @@ module tetrium_agu #(
   end
   // (the next word's sums take the offset + 4, formed from the register in parallel with the
   //  base select: no adder behind the other)
-  wire [31:0] off4    = {bp.off[31:2] + 30'd1, bp.off[1:0]};
-  wire [31:0] soff4   = {bp.soff[31:2] + 30'd1, bp.soff[1:0]};
+  // (lin + 4 = base + off + 4 as one carry-save step and one adder: no incrementer in front of the adder)
+  function automatic logic [63:0] csa4(input logic [31:0] a, input logic [31:0] b);
+    logic [31:0] k, s, c;
+    k = 32'd4;
+    s = a ^ b ^ k;
+    c = (a & b) | (a & k) | (b & k);
+    return {s, c[30:0], 1'b0};
+  endfunction
+  wire [63:0] p4      = csa4(sbase, bp.off);
+  wire [63:0] s4      = csa4(b_ssb, bp.soff);
   wire [31:0] ac_lnr  = sbase + bp.off;               // (before the A20 gate)
-  wire [31:0] ac_l4r  = sbase + off4;
-  wire [31:0] ac_lin  = a20(ac_lnr);
-  wire [31:0] ac_lin4 = a20(ac_l4r);
+  wire [31:0] ac_l4r  = p4[63:32] + p4[31:0];
+  logic [31:0] ac_lin;
+  always_comb ac_lin  = a20(ac_lnr);
+  logic [31:0] ac_lin4;
+  always_comb ac_lin4 = a20(ac_l4r);
   localparam int TLB = $clog2(`LINE_B);                 // D-cache geometry (tetrium_mem.sv)
   localparam int TWB = $clog2(`DC_KB * 1024 / `DC_WAYS);
   // D-cache rows (the BRAM read address): low 13 bits only
   wire [12:0] rsum0 = bp.off[12:0] + sbase[12:0];
-  wire [12:0] rsum4 = off4[12:0] + sbase[12:0];
+  wire [12:0] rsum4 = p4[44:32] + p4[12:0];
   assign ac_row  = rsum0[12:3];
   assign ac_row1 = rsum4[12:3];
   assign ac_w2   = {rsum4[2], rsum0[2]};
   wire [31:0] ssb   = b_ssb;
   wire [31:0] slnr  = ssb + bp.soff;
-  wire [31:0] sl4r  = ssb + soff4;
-  wire [31:0] slin  = a20(slnr);
-  wire [31:0] slin4 = a20(sl4r);
-  // limit / rights descriptors of both accesses (see the limit check above)
+  wire [31:0] sl4r  = s4[63:32] + s4[31:0];
+  logic [31:0] slin;
+  always_comb slin  = a20(slnr);
+  logic [31:0] slin4;
+  always_comb slin4 = a20(sl4r);
+  // limit / rights fault of both accesses (see the limit check above), from A2's registers
   //   writable: access bit 1 (and, in protected mode, not code); execute-only: code without R
-  function automatic logic [LC_W-1:0] lcd(input logic [31:0] lm, input logic [7:0] ac, input logic db,
-                                          input logic nul, input logic [1:0] n, input logic [NXW-1:0] nx, input logic rd,
-                                          input logic wr, input logic pm);
-    logic [LC_W-1:0] c;
-    logic ed;
-    ed = (ac[4:3] == 2'b10) && ac[2];
-    c[LC_ED]      = ed;
-    c[LC_BIG]     = db;
-    c[LC_N +: 2]  = n;
-    c[LC_NX +: NXW] = nx;
-    c[LC_LT]      = (lm < 32'(nx));
-    c[LC_X +: 32] = ed ? lm : lm - 32'(nx);
-    c[LC_RF]      = nul || (wr && (!ac[1] || (pm && ac[3]))) || (rd && pm && (ac[3] && !ac[1]));
-    return c;
+  //   expand-up: o + nx > lm  <=>  o + nx + ~lm >= 0 in 34 bits: one three-input sum, its sign
+  function automatic logic [3:0] lfa(input logic [31:0] o, input logic [NXW-1:0] nx, input logic [31:0] lm, input logic [7:0] ac,
+                                     input logic db, input logic nul, input logic rd, input logic wr, input logic pm);
+    logic [33:0] s;
+    s = {2'b00, o} + {{(34-NXW){1'b0}}, nx} + {2'b11, ~lm};
+    return {nul || (wr && (!ac[1] || (pm && ac[3]))) || (rd && pm && (ac[3] && !ac[1])),     // rights
+            (ac[4:3] == 2'b10) && ac[2],                                                    // expand-down
+            !s[33],                                                                         // expand-up: o + nx > lm
+            (o <= lm) || hiend(o, nx, db)};                                                 // expand-down: o <= lm or beyond FFFF / FFFFFFFF
   endfunction
-  logic [LC_W-1:0] n_pl, n_sl;
-  assign n_pl = lcd(plim, pacc, pdb, pnul, bp.pal, bp.pnx, bp.prd, bp.pwr, e_pm);
-  assign n_sl = lcd(slim_s, sacc, sdb, snul, bp.snb1, NXW'(bp.snb1), 1'b0, 1'b1, e_pm);
+  wire [3:0] n_pf = lfa(bp.off, bp.pnx, plim, pacc, pdb, pnul, bp.prd, bp.pwr, e_pm);
+  wire [3:0] n_sf = lfa(bp.soff, NXW'(bp.snb1), slim_s, sacc, sdb, snul, 1'b0, 1'b1, e_pm);
   // direct branch target beyond the code segment limit
   wire  n_tbad = (bp.tgt > sl[1]);
 
-  // ---------------------------------------------------------------- paging: micro-TLB check
-  // The page of each access is looked up in the data micro-TLB (set linear[12 +: UT_SB]); the
+  // ---------------------------------------------------------------- paging: D-TLB check
+  // The page of each access is looked up in the D-TLB (set linear[12 +: DTLB_SB]); the
   // physical page and the rights check for the uop's access go to M with it.  A miss
-  // (paging on) makes M replay the uop through the TLB (one cycle per address).
+  // (paging on) makes M replay the uop through the L2 TLB (two cycles per address).
   //   entry {tag[16:0], ppn[19:0], U, W, D, PCD, PWT}
   localparam int PE_U = 4, PE_W = 3, PE_D = 2, PE_PCD = 1;
   function automatic logic lp_ok(input logic [41:0] e, input logic user, input logic wr,
@@ -925,36 +947,39 @@ module tetrium_agu #(
   // (protected mode: a descriptor or IDT gate beyond its table's limit is not read)
   // (a GDT access with the null selector is not done either: the 486 loads a null selector
   // without reading the GDT, which with paging would set the page's accessed bit)
-  wire        b_oob  = e_pm && ((b_ssel[6] && (((bp.off | 32'd7) > {16'h0, e_gdtl}) || (bp.off[31:3] == 29'h0))) ||
-                                (b_ssel[7] && ((bp.off | 32'd7) > e_ldtl)) ||
-                                (b_ssel[8] && ((bp.off | 32'd7) > {16'h0, e_idtl}))) ||
-                     // (the I/O permission bitmap word, also in V86: E raises #GP(0); none of it is read)
-                     (b_ssel[9] && (bp.off > e_trl));
+  // (the I/O permission bitmap word (TR), also in V86: E raises #GP(0); none of it is read)
+  // (one comparator: the limit of the table selected; a descriptor / gate is 8 bytes, the bitmap word is checked at its offset)
+  wire [31:0] b_tlim = b_ssel[6] ? {16'h0, e_gdtl} : b_ssel[7] ? e_ldtl : b_ssel[8] ? {16'h0, e_idtl} : e_trl;
+  wire        b_tgt  = ((bp.off | {29'h0, {3{!b_ssel[9]}}}) > b_tlim);
+  wire        b_oob  = (b_tgt && ((e_pm && (b_ssel[6] || b_ssel[7] || b_ssel[8])) || b_ssel[9])) ||
+                       (e_pm && b_ssel[6] && (bp.off[31:3] == 29'h0));
   // (RPROBE: limit / rights check only, the address is not accessed)
   wire        b_nacc = b_oob || (bp.uw[UW_EOP_L +: UW_EOP_W] == 7'(E_RPROBE));
-  wire        pgacc  = (b_mrd || bp.pwr) && !b_nacc;  // the uop accesses its primary / secondary address
+  // the uop accesses its primary / secondary address (a descriptor read beyond its table's limit is looked up too: no side effect,
+  // E does not walk for it (m_noacc); RPROBE is not looked up)
+  wire        pgacc  = (b_mrd || bp.pwr) && (bp.uw[UW_EOP_L +: UW_EOP_W] != 7'(E_RPROBE));
   wire        sgacc  = (b_wr == WR_SEC);
-  // micro-TLB lookup: {ok (hit with the rights of the access), hit, micro way, TLB way, entry};
+  // D-TLB lookup: {ok (hit with the rights of the access), hit, entry index, entry};
   // the rights are checked on every way of the set in parallel with the tag compares
-  localparam int USB = `UT_SB, UWY = `UT_WAYS, UNS = 1 << USB;
-  function automatic logic [50:0] ulook(input logic [31:12] a, input logic user, input logic wr,
+  localparam int USB = `DTLB_SB, UWY = `DTLB_WAYS, UNS = 1 << USB;
+  function automatic logic [48:0] ulook(input logic [31:12] a, input logic user, input logic wr,
                                         input logic wpb, input logic w0);
-    // {ok, hit, entry index, TLB way, entry}: the ways of set a[12 +: USB] (w0: way 0 only)
+    // {ok, hit, entry index, entry}: the ways of set a[12 +: USB] (w0: way 0 only)
     // (entries selected by compares with constants: an index times the entry width became
     //  DSP multipliers in Quartus)
-    logic [41:0] e; logic h, hi, ok; logic [4:0] ix; logic [1:0] tw; int s;
+    logic [41:0] e; logic h, hi, ok; logic [4:0] ix; int s;
     s = (USB == 0) ? 0 : (int'(a[15:12]) & (UNS - 1));
-    e = '0; h = 1'b0; ok = 1'b0; ix = '0; tw = '0;
+    e = '0; h = 1'b0; ok = 1'b0; ix = '0;
     for (int q = 0; q < UNS * UWY; q++)
-      if ((q / UWY) == s && (q % UWY) == 0) begin e = ut_e[q * 42 +: 42]; ix = 5'(q); tw = ut_w[q * 2 +: 2]; end
+      if ((q / UWY) == s && (q % UWY) == 0) begin e = dt_e[q * 42 +: 42]; ix = 5'(q); end
     for (int q = 0; q < UNS * UWY; q++)
       if ((q / UWY) == s && !(w0 && (q % UWY) != 0)) begin
-        hi = ut_v[q] && (ut_e[q * 42 + 25 +: 17] == a[31:15]) && (USB >= 3 || ut_lo[q * 3 +: 3] == a[14:12]);
-        ok = ok || (hi && lp_ok(ut_e[q * 42 +: 42], user, wr, wpb));
+        hi = dt_v[q] && (dt_e[q * 42 + 25 +: 17] == a[31:15]) && (USB >= 3 || dt_lo[q * 3 +: 3] == a[14:12]);
+        ok = ok || (hi && lp_ok(dt_e[q * 42 +: 42], user, wr, wpb));
         h = h || hi;
-        if (hi) begin e = ut_e[q * 42 +: 42]; ix = 5'(q); tw = ut_w[q * 2 +: 2]; end
+        if (hi) begin e = dt_e[q * 42 +: 42]; ix = 5'(q); end
       end
-    return {ok, h, ix, tw, e};
+    return {ok, h, ix, e};
   endfunction
   // 4, 8 or 16 sets, one or two ways: sum-addressed.  The set linear[12 +: USB] is base + off +
   // c12 there (c12: carry out of the low 12 bits); both candidate sets are read in
@@ -968,60 +993,60 @@ module tetrium_agu #(
     k = (x & y) | ((x ^ y) & ~t);
     return ~|((x ^ y ^ t) ^ {k[UTB-2:0], cin});
   endfunction
-  // one candidate set: {ok, hit, entry index, TLB way, entry} (no hit: way 0)
-  function automatic logic [50:0] uset(input logic [3:0] st, input logic cy, input logic [31:12] bs,
+  // one candidate set: {ok, hit, entry index, entry} (no hit: way 0)
+  function automatic logic [48:0] uset(input logic [3:0] st, input logic cy, input logic [31:12] bs,
                                        input logic [31:12] of, input logic user, input logic wr, input logic wpb);
-    logic [41:0] e0, e1; logic [1:0] w0, w1; logic [2:0] l0, l1; logic v0, v1, h0, h1;
+    logic [41:0] e0, e1; logic [2:0] l0, l1; logic v0, v1, h0, h1;
     logic [31:12] t0x, t1x;
-    e0 = '0; e1 = '0; w0 = '0; w1 = '0; v0 = 1'b0; v1 = 1'b0; l0 = '0; l1 = '0;
+    e0 = '0; e1 = '0; v0 = 1'b0; v1 = 1'b0; l0 = '0; l1 = '0;
     for (int kq = 0; kq < UNS; kq++)
       if (st == 4'(kq)) begin
-        l0 = ut_lo[(kq * UWY) * 3 +: 3]; l1 = ut_lo[(kq * UWY + UWY - 1) * 3 +: 3];
-        e0 = ut_e[(kq * UWY) * 42 +: 42]; w0 = ut_w[(kq * UWY) * 2 +: 2]; v0 = ut_v[kq * UWY];
+        l0 = dt_lo[(kq * UWY) * 3 +: 3]; l1 = dt_lo[(kq * UWY + UWY - 1) * 3 +: 3];
+        e0 = dt_e[(kq * UWY) * 42 +: 42]; v0 = dt_v[kq * UWY];
         if (UWY == 2) begin
-          e1 = ut_e[(kq * UWY + UWY - 1) * 42 +: 42]; w1 = ut_w[(kq * UWY + UWY - 1) * 2 +: 2]; v1 = ut_v[kq * UWY + UWY - 1];
+          e1 = dt_e[(kq * UWY + UWY - 1) * 42 +: 42]; v1 = dt_v[kq * UWY + UWY - 1];
         end
       end
     t0x = {e0[41:25], l0}; t1x = {e1[41:25], l1};
     h0 = v0 && sumeq(bs[31:12+USB], of[31:12+USB], t0x[31:12+USB], cy);
     h1 = v1 && sumeq(bs[31:12+USB], of[31:12+USB], t1x[31:12+USB], cy);
-    if (UWY == 1) return {1'b0, h0, 1'b0, st, w0, e0};
+    if (UWY == 1) return {1'b0, h0, 1'b0, st, e0};
     return {(h0 && lp_ok(e0, user, wr, wpb)) || (h1 && lp_ok(e1, user, wr, wpb)),
-            h0 || h1, st, h1, h1 ? w1 : w0, h1 ? e1 : e0};
+            h0 || h1, st, h1, h1 ? e1 : e0};
   endfunction
   // one way: the two candidate sets s0 and s0 + 1 always differ in parity, so one 8:1 (USB 4)
   // read of the even sets (index s1 / 2) and one of the odd sets (index s0 / 2) cover both; the
   // set s0 + c12 is the odd one when c12 ^ s0[0]
-  function automatic logic [50:0] upar(input logic pa, input logic [3:0] ix, input logic cy, input logic [31:12] bs,
+  function automatic logic [48:0] upar(input logic pa, input logic [3:0] ix, input logic cy, input logic [31:12] bs,
                                        input logic [31:12] of);
-    logic [41:0] e0; logic [1:0] w0; logic [2:0] l0; logic v0, h0;
+    logic [41:0] e0; logic [2:0] l0; logic v0, h0;
     logic [31:12] t0x;
     logic [3:0] st;
-    e0 = '0; w0 = '0; v0 = 1'b0; l0 = '0;
+    e0 = '0; v0 = 1'b0; l0 = '0;
     st = {ix[2:0], pa} & 4'(UNS - 1);
     for (int kq = 0; kq < UNS; kq++)
       if ((kq % 2) == int'(pa) && (kq / 2) == int'(ix)) begin
-        l0 = ut_lo[kq * 3 +: 3]; e0 = ut_e[kq * 42 +: 42]; w0 = ut_w[kq * 2 +: 2]; v0 = ut_v[kq];
+        l0 = dt_lo[kq * 3 +: 3]; e0 = dt_e[kq * 42 +: 42]; v0 = dt_v[kq];
       end
     t0x = {e0[41:25], l0};
     h0 = v0 && sumeq(bs[31:12+USB], of[31:12+USB], t0x[31:12+USB], cy);
-    return {1'b0, h0, 1'b0, st, w0, e0};
+    return {1'b0, h0, 1'b0, st, e0};
   endfunction
   // (16 x 1: the entries in LUT RAM, one copy per parity and access, read with the set
-  //  indices of the sum; the valid bits and TLB ways stay in the MMU's registers)
-  function automatic logic [50:0] upm(input logic pa, input logic [2:0] ix, input logic cy, input logic [31:12] bs,
+  //  indices of the sum; the valid bits stay in the MMU's registers)
+  function automatic logic [48:0] upm(input logic pa, input logic [2:0] ix, input logic cy, input logic [31:12] bs,
                                       input logic [31:12] of, input logic [41:0] e0);
-    logic [1:0] w0; logic v0, h0;
-    w0 = '0; v0 = 1'b0;
+    logic v0, h0;
+    v0 = 1'b0;
     for (int kq = 0; kq < 16; kq++)
-      if ((kq % 2) == int'(pa) && (kq / 2) == int'(ix)) begin w0 = ut_w[kq * 2 +: 2]; v0 = ut_v[kq]; end
+      if ((kq % 2) == int'(pa) && (kq / 2) == int'(ix)) v0 = dt_v[kq];
     h0 = v0 && sumeq(bs[31:16], of[31:16], e0[41:26], cy);
     // (tag bit linear[15] is the set's bit 3, as the MMU's copy shows it: not stored)
-    return {1'b0, h0, 1'b0, ix, pa, w0, e0[41:26], ix[2], e0[24:0]};
+    return {1'b0, h0, 1'b0, ix, pa, e0[41:26], ix[2], e0[24:0]};
   endfunction
-  function automatic logic [50:0] ufm(input logic [31:0] bs, input logic [31:0] of, input logic [41:0] ue,
+  function automatic logic [48:0] ufm(input logic [31:0] bs, input logic [31:0] of, input logic [41:0] ue,
                                       input logic [41:0] uo);
-    logic [4:0] s0, s1; logic [5:0] s1x; logic [12:0] lo; logic [50:0] re, ro;
+    logic [4:0] s0, s1; logic [5:0] s1x; logic [12:0] lo; logic [48:0] re, ro;
     lo = {1'b0, bs[11:0]} + {1'b0, of[11:0]};
     s0 = {1'b0, bs[15:12]} + {1'b0, of[15:12]};
     s1x = {1'b0, bs[15:12], 1'b1} + {1'b0, of[15:12], 1'b1};     // (s0 + 1, its own sum)
@@ -1031,9 +1056,9 @@ module tetrium_agu #(
     return (lo[12] ^ s0[0]) ? ro : re;
   endfunction
   localparam bit UML = (UWY == 1) && (USB == 4);
-  // (16 x 2: as 16 x 1 with one LUT RAM copy per way; UT_SEC0: the secondary address reads way 0 only)
+  // (16 x 2: as 16 x 1 with one LUT RAM copy per way; DTLB_SEC0: the secondary address reads way 0 only)
   localparam bit U2M = (UWY == 2) && (USB == 4);
-  localparam bit US0 = U2M && (`UT_SEC0 != 0);
+  localparam bit US0 = U2M && (`DTLB_SEC0 != 0);
   wire [3:0]  ups0 = sbase[15:12] + bp.off[15:12], uss0 = ssb[15:12] + bp.soff[15:12];
   wire [4:0]  ups1x = {sbase[15:12], 1'b1} + {bp.off[15:12], 1'b1};   // (+ 1: own sums, not chained)
   wire [4:0]  uss1x = {ssb[15:12], 1'b1} + {bp.soff[15:12], 1'b1};
@@ -1047,43 +1072,43 @@ module tetrium_agu #(
   wire [41:0] ve_p, ve_s, vo_p, vo_s;      // (16 x 2: way 1)
   generate if (UML) begin : g_uml
     tetrium_lutram #(.AW(3), .DW(42), .NR(2)) u_ue (
-        .clk(clk), .clr(1'b0), .we(ut_we && !ut_wa[0]), .waddr(ut_wa[3:1]), .wdata(ut_wd),
+        .clk(clk), .clr(1'b0), .we(dt_we && !dt_wa[0]), .waddr(dt_wa[3:1]), .wdata(dt_wd),
         .raddr({uss1[3:1], ups1[3:1]}), .rdata({ue_s, ue_p}));
     tetrium_lutram #(.AW(3), .DW(42), .NR(2)) u_uo (
-        .clk(clk), .clr(1'b0), .we(ut_we && ut_wa[0]), .waddr(ut_wa[3:1]), .wdata(ut_wd),
+        .clk(clk), .clr(1'b0), .we(dt_we && dt_wa[0]), .waddr(dt_wa[3:1]), .wdata(dt_wd),
         .raddr({uss0[3:1], ups0[3:1]}), .rdata({uo_s, uo_p}));
     assign ve_p = '0; assign ve_s = '0; assign vo_p = '0; assign vo_s = '0;
   end else if (U2M) begin : g_u2m
-    // ut_wa = {set, way}: even / odd sets of each way
+    // dt_wa = {set, way}: even / odd sets of each way
     tetrium_lutram #(.AW(3), .DW(42), .NR(2)) u_ue (
-        .clk(clk), .clr(1'b0), .we(ut_we && !ut_wa[1] && !ut_wa[0]), .waddr(ut_wa[4:2]), .wdata(ut_wd),
+        .clk(clk), .clr(1'b0), .we(dt_we && !dt_wa[1] && !dt_wa[0]), .waddr(dt_wa[4:2]), .wdata(dt_wd),
         .raddr({uss1[3:1], ups1[3:1]}), .rdata({ue_s, ue_p}));
     tetrium_lutram #(.AW(3), .DW(42), .NR(2)) u_uo (
-        .clk(clk), .clr(1'b0), .we(ut_we && ut_wa[1] && !ut_wa[0]), .waddr(ut_wa[4:2]), .wdata(ut_wd),
+        .clk(clk), .clr(1'b0), .we(dt_we && dt_wa[1] && !dt_wa[0]), .waddr(dt_wa[4:2]), .wdata(dt_wd),
         .raddr({uss0[3:1], ups0[3:1]}), .rdata({uo_s, uo_p}));
     if (US0) begin : g_s0
       tetrium_lutram #(.AW(3), .DW(42), .NR(1)) u_ve (
-          .clk(clk), .clr(1'b0), .we(ut_we && !ut_wa[1] && ut_wa[0]), .waddr(ut_wa[4:2]), .wdata(ut_wd),
+          .clk(clk), .clr(1'b0), .we(dt_we && !dt_wa[1] && dt_wa[0]), .waddr(dt_wa[4:2]), .wdata(dt_wd),
           .raddr(ups1bx[4:2]), .rdata(ve_p));
       tetrium_lutram #(.AW(3), .DW(42), .NR(1)) u_vo (
-          .clk(clk), .clr(1'b0), .we(ut_we && ut_wa[1] && ut_wa[0]), .waddr(ut_wa[4:2]), .wdata(ut_wd),
+          .clk(clk), .clr(1'b0), .we(dt_we && dt_wa[1] && dt_wa[0]), .waddr(dt_wa[4:2]), .wdata(dt_wd),
           .raddr(ups0b[3:1]), .rdata(vo_p));
       assign ve_s = '0; assign vo_s = '0;
     end else begin : g_s1
       tetrium_lutram #(.AW(3), .DW(42), .NR(2)) u_ve (
-          .clk(clk), .clr(1'b0), .we(ut_we && !ut_wa[1] && ut_wa[0]), .waddr(ut_wa[4:2]), .wdata(ut_wd),
+          .clk(clk), .clr(1'b0), .we(dt_we && !dt_wa[1] && dt_wa[0]), .waddr(dt_wa[4:2]), .wdata(dt_wd),
           .raddr({uss1bx[4:2], ups1bx[4:2]}), .rdata({ve_s, ve_p}));
       tetrium_lutram #(.AW(3), .DW(42), .NR(2)) u_vo (
-          .clk(clk), .clr(1'b0), .we(ut_we && ut_wa[1] && ut_wa[0]), .waddr(ut_wa[4:2]), .wdata(ut_wd),
+          .clk(clk), .clr(1'b0), .we(dt_we && dt_wa[1] && dt_wa[0]), .waddr(dt_wa[4:2]), .wdata(dt_wd),
           .raddr({uss0b[3:1], ups0b[3:1]}), .rdata({vo_s, vo_p}));
     end
   end else begin : g_nouml
     assign ue_p = '0; assign ue_s = '0; assign uo_p = '0; assign uo_s = '0;
     assign ve_p = '0; assign ve_s = '0; assign vo_p = '0; assign vo_s = '0;
   end endgenerate
-  function automatic logic [50:0] ufast(input logic [31:0] bs, input logic [31:0] of, input logic user,
+  function automatic logic [48:0] ufast(input logic [31:0] bs, input logic [31:0] of, input logic user,
                                         input logic wr, input logic wpb);
-    logic [4:0] s0, s1; logic [12:0] lo; logic [50:0] r0, r1, re, ro;
+    logic [4:0] s0, s1; logic [12:0] lo; logic [48:0] r0, r1, re, ro;
     lo = {1'b0, bs[11:0]} + {1'b0, of[11:0]};
     s0 = {1'b0, bs[15:12] & 4'(UNS - 1)} + {1'b0, of[15:12] & 4'(UNS - 1)};
     s1 = s0 + 5'd1;
@@ -1100,27 +1125,25 @@ module tetrium_agu #(
   // 16 x 2: each way and parity as upm, plus its micro-tag match (the tag's low bits linear[19:16],
   // their sumeq terms): the valid ways of a set never share a micro-tag (the MMU's fill rule), so
   // the data is the way whose micro-tag matches, without waiting for the full compare
-  // {micro-tag match, hit, TLB way, entry}
-  function automatic logic [45:0] u2p(input logic pa, input logic [2:0] ix, input logic wy, input logic cy,
+  // {micro-tag match, hit, entry}
+  function automatic logic [43:0] u2p(input logic pa, input logic [2:0] ix, input logic wy, input logic cy,
                                       input logic [31:12] bs, input logic [31:12] of, input logic [41:0] e0);
-    logic [1:0] w0; logic v0; logic [15:0] x, y, t, k, d;
-    w0 = '0; v0 = 1'b0;
+    logic v0; logic [15:0] x, y, t, k, d;
+    v0 = 1'b0;
     for (int kq = 0; kq < 16; kq++)
-      if ((kq % 2) == int'(pa) && (kq / 2) == int'(ix)) begin
-        w0 = ut_w[(kq * 2 + int'(wy)) * 2 +: 2]; v0 = ut_v[kq * 2 + int'(wy)];
-      end
+      if ((kq % 2) == int'(pa) && (kq / 2) == int'(ix)) v0 = dt_v[kq * 2 + int'(wy)];
     x = bs[31:16]; y = of[31:16]; t = e0[41:26];
     k = (x & y) | ((x ^ y) & ~t);
     d = (x ^ y ^ t) ^ {k[14:0], cy};
-    return {v0 && ~|d[3:0], v0 && ~|d, w0, e0[41:26], ix[2], e0[24:0]};
+    return {v0 && ~|d[3:0], v0 && ~|d, e0[41:26], ix[2], e0[24:0]};
   endfunction
-  // {way 1 hit, way 0 hit, ok, hit, {set, way}, TLB way, entry} (w0o: way 0 only; ok: the selected
+  // {way 1 hit, way 0 hit, ok, hit, {set, way}, entry} (w0o: way 0 only; ok: the selected
   // entry's rights for the access).  The way is picked within each parity first (the micro-tag
   // compares do not wait for c12), so c12 drives only the last 2:1 mux, as with one way.
-  function automatic logic [52:0] u2l(input logic [31:0] bs, input logic [31:0] of, input logic [41:0] ue,
+  function automatic logic [50:0] u2l(input logic [31:0] bs, input logic [31:0] of, input logic [41:0] ue,
                                       input logic [41:0] uo, input logic [41:0] ve, input logic [41:0] vo,
                                       input logic w0o, input logic user, input logic wr, input logic wpb);
-    logic [4:0] s0, s1; logic [5:0] s1x; logic [12:0] lo; logic [45:0] a0, b0, a1, b1, xe, xo, r;
+    logic [4:0] s0, s1; logic [5:0] s1x; logic [12:0] lo; logic [43:0] a0, b0, a1, b1, xe, xo, r;
     logic pa, me, mo, ce, co, ke, ko; logic [3:0] st;
     lo = {1'b0, bs[11:0]} + {1'b0, of[11:0]};
     s0 = {1'b0, bs[15:12]} + {1'b0, of[15:12]};
@@ -1132,8 +1155,8 @@ module tetrium_agu #(
     b0 = u2p(1'b1, s0[3:1], 1'b0, co, bs[31:12], of[31:12], uo);
     a1 = u2p(1'b0, s1[3:1], 1'b1, ce, bs[31:12], of[31:12], ve);
     b1 = u2p(1'b1, s0[3:1], 1'b1, co, bs[31:12], of[31:12], vo);
-    me = !w0o && a1[45];
-    mo = !w0o && b1[45];
+    me = !w0o && a1[43];
+    mo = !w0o && b1[43];
     xe = me ? a1 : a0;
     xo = mo ? b1 : b0;
     ke = me ? lp_ok(a1[41:0], user, wr, wpb) : lp_ok(a0[41:0], user, wr, wpb);
@@ -1141,53 +1164,72 @@ module tetrium_agu #(
     pa = lo[12] ^ s0[0];
     r = pa ? xo : xe;
     st = pa ? {s0[3:1], 1'b1} : {s1[3:1], 1'b0};
-    return {!w0o && (pa ? b1[44] : a1[44]), pa ? b0[44] : a0[44], pa ? ko : ke,
-            (pa ? b0[44] : a0[44]) || (!w0o && (pa ? b1[44] : a1[44])), st, pa ? mo : me, r[43:0]};
+    return {!w0o && (pa ? b1[42] : a1[42]), pa ? b0[42] : a0[42], pa ? ko : ke,
+            (pa ? b0[42] : a0[42]) || (!w0o && (pa ? b1[42] : a1[42])), st, pa ? mo : me, r[41:0]};
   endfunction
-  wire [52:0] u2p_n = U2M ? u2l(sbase, bp.off, ue_p, uo_p, ve_p, vo_p, 1'b0, b_user, bp.pwr, wp) : '0;
-  wire [52:0] u2s_n = U2M ? u2l(ssb, bp.soff, ue_s, uo_s, ve_s, vo_s, US0, b_user, 1'b1, wp) : '0;
-  wire [50:0] upl_n  = U2M ? u2p_n[50:0] : UML ? ufm(sbase, bp.off, ue_p, uo_p) :
+  logic [50:0] u2p_n;
+  always_comb u2p_n = U2M ? u2l(sbase, bp.off, ue_p, uo_p, ve_p, vo_p, 1'b0, b_user, bp.pwr, wp) : '0;
+  logic [50:0] u2s_n;
+  always_comb u2s_n = U2M ? u2l(ssb, bp.soff, ue_s, uo_s, ve_s, vo_s, US0, b_user, 1'b1, wp) : '0;
+  logic [48:0] upl_n;
+  always_comb upl_n  = U2M ? u2p_n[48:0] : UML ? ufm(sbase, bp.off, ue_p, uo_p) :
                        UFAST ? ufast(sbase, bp.off, b_user, bp.pwr, wp) : ulook(ac_lin[31:12], b_user, bp.pwr, wp, 1'b0);
-  wire [50:0] usl_n  = U2M ? u2s_n[50:0] : UML ? ufm(ssb, bp.soff, ue_s, uo_s) :
+  logic [48:0] usl_n;
+  always_comb usl_n  = U2M ? u2s_n[48:0] : UML ? ufm(ssb, bp.soff, ue_s, uo_s) :
                        UFAST ? ufast(ssb, bp.soff, b_user, 1'b1, wp) : ulook(slin[31:12], b_user, 1'b1, wp, 1'b0);
   // per-way misses (registered apart: M's replay decision ANDs them; other configurations: way 0)
-  wire        pm0 = U2M ? !u2p_n[51] : !upl_n[49], pm1 = U2M ? !u2p_n[52] : 1'b1;
-  wire        sm0 = U2M ? !u2s_n[51] : !usl_n[49], sm1 = U2M ? !u2s_n[52] : 1'b1;
+  wire        pm0 = U2M ? !u2p_n[49] : !upl_n[47], pm1 = U2M ? !u2p_n[50] : 1'b1;
+  wire        sm0 = U2M ? !u2s_n[49] : !usl_n[47], sm1 = U2M ? !u2s_n[50] : 1'b1;
 `ifdef SIM
   // (the sum-addressed lookup must agree with the plain one whenever paging is on; 16 x 2: on hits)
-  wire [50:0] upl_r = ulook(ac_lin[31:12], b_user, bp.pwr, wp, 1'b0);
-  wire [50:0] usl_r = ulook(slin[31:12], b_user, 1'b1, wp, US0);
+  logic [48:0] upl_r;
+  always_comb upl_r = ulook(ac_lin[31:12], b_user, bp.pwr, wp, 1'b0);
+  logic [48:0] usl_r;
+  always_comb usl_r = ulook(slin[31:12], b_user, 1'b1, wp, US0);
   always_ff @(posedge clk)
     if (pg && b_adv && !hold_m && !rst &&
-        ((UFAST && !U2M && (upl_n[49:0] != upl_r[49:0] || usl_n[49:0] != usl_r[49:0] ||
-                            (UWY > 1 && (upl_n[50] != upl_r[50] || usl_n[50] != usl_r[50])))) ||
-         (U2M && (upl_n[49] != upl_r[49] || usl_n[49] != usl_r[49] ||
-                  (upl_n[49] && upl_n[48:0] != upl_r[48:0]) || (usl_n[49] && usl_n[48:0] != usl_r[48:0])))))
-      $fatal(1, "agu: sum-addressed micro-TLB lookup differs: lin %08x %08x p %013x/%013x s %013x/%013x base %08x off %08x ssb %08x soff %08x", ac_lin, slin, upl_n, upl_r, usl_n, usl_r, sbase, bp.off, ssb, bp.soff);
+        ((UFAST && !U2M && (upl_n[47:0] != upl_r[47:0] || usl_n[47:0] != usl_r[47:0] ||
+                            (UWY > 1 && (upl_n[48] != upl_r[48] || usl_n[48] != usl_r[48])))) ||
+         (U2M && (upl_n[47] != upl_r[47] || usl_n[47] != usl_r[47] ||
+                  (upl_n[47] && upl_n[46:0] != upl_r[46:0]) || (usl_n[47] && usl_n[46:0] != usl_r[46:0])))))
+      $fatal(1, "agu: sum-addressed D-TLB lookup differs: lin %08x %08x p %013x/%013x s %013x/%013x base %08x off %08x ssb %08x soff %08x", ac_lin, slin, upl_n, upl_r, usl_n, usl_r, sbase, bp.off, ssb, bp.soff);
 `endif
   wire [41:0] pe_n   = upl_n[41:0];
   wire [41:0] se_n   = usl_n[41:0];
   // rights of the access, registered into M: with one way the set's entry is the only
   // candidate, so its rights are taken without the tag compare (a miss is replayed in M,
-  // which writes the TLB's result, or 0 when the TLB misses too: the walk is left to E);
+  // which writes the L2 TLB's result, or 0 when that misses too: the walk is left to E);
   // 16 x 2: those of the way whose micro-tag matches (u2l)
-  wire        pok_n  = (UWY == 1) ? lp_ok(pe_n, b_user, bp.pwr, wp) : upl_n[50];
-  wire        sok_n  = (UWY == 1) ? lp_ok(se_n, b_user, 1'b1, wp) : usl_n[50];
+  wire        pok_n  = (UWY == 1) ? lp_ok(pe_n, b_user, bp.pwr, wp) : upl_n[48];
+  wire        sok_n  = (UWY == 1) ? lp_ok(se_n, b_user, 1'b1, wp) : usl_n[48];
   // (q_rpp / q_rps / q_phit / q_shit: per-way terms, registered)
   logic        q_rpa, q_rpb, q_rsa, q_rsb, q_pha, q_phb, q_sha, q_shb;
   wire         q_rpp = q_rpa && q_rpb, q_rps = q_rsa && q_rsb;
   wire         q_phit = q_pha || q_phb, q_shit = q_sha || q_shb;
   logic        q_pacc, q_sacc;
-  logic [1:0]  q_pway, q_sway;
-  logic [4:0]  q_puw, q_suw;     // micro-TLB entry of the hits
+  logic [4:0]  q_puw, q_suw;     // D-TLB entry of the hits
   // (the replay ends with a re-read of the uop's own rows: one more cycle if E's late
   // port had the read port)
-  logic        q_rr;
+  // (MOV TRn waits here while the L2 TLB is being cleared, after a CR3 write: q_tw, the uop is one)
+  logic        q_rr, q_tw;
   assign m_rp   = m_valid && (q_rpp || q_rps || q_rr);
-  always_ff @(posedge clk) q_rr <= hold_m && m_valid && m_rp && x_act;
-  // (the TLB port's own copies of the pages: m_lin / m_slin have a wide fanout)
+  wire         tw_n = hold_m ? q_tw : (bp.uw[UW_EOP_L +: UW_EOP_W] == 7'(E_TWR)) && bp.op[2];
+  always_ff @(posedge clk) begin
+    q_tw <= tw_n;
+    q_rr <= (hold_m && m_valid && m_rp && x_act) || (tw_n && l2_clr);
+  end
+  // (the L2 TLB port's own copies of the pages: m_lin / m_slin have a wide fanout)
   (* preserve *) logic [31:12] m_lint, m_slint;
+  // the secondary is on the primary's page (registered from M's own registers: valid from the uop's second cycle in M, and
+  // dl_gnt comes in the second at the earliest)
+  logic        q_same;
+  always_ff @(posedge clk) q_same <= (m_lint == m_slint);
+`ifdef SIM
+  always_ff @(posedge clk) if (!rst && m_valid && q_rpp && q_rps && dl_gnt && dl_hit && (q_same != (dl_a == m_slin[31:12])))
+    $fatal(1, "agu: q_same wrong");
+`endif
   assign dl_a   = q_rpp ? m_lint : m_slint;
+  assign dl_req = m_valid && (q_rpp || q_rps);
   wire   m_user = (e_cpl == 2'd3) && !mp.uw[UW_SV_L];
   wire   m_wpri = mp.pwr;
   assign dl_user = m_user;
@@ -1195,12 +1237,10 @@ module tetrium_agu #(
   assign mlp_p_ld = m_valid && q_rpp && dl_gnt && dl_hit;
   assign mlp_s_ld = m_valid && !q_rpp && q_rps && dl_gnt && dl_hit;
   assign mlp_vpn  = dl_a;
-  // micro-TLB hits touch the TLB LRU bits when the uop leaves M
+  // D-TLB hits touch its LRU bits when the uop leaves M
   wire   m_go   = m_valid && !hold_m;
-  assign lt_v   = {1'b0, pg && m_go && q_sacc && q_shit, pg && m_go && q_pacc && q_phit};
-  assign lt_sw  = {5'd0, m_slin[14:12], q_sway, m_lin[14:12], q_pway};
-  assign ut_tv  = {m_go && q_sacc && q_shit, m_go && q_pacc && q_phit};
-  assign ut_tsw = {q_suw, q_puw};
+  assign dt_tv  = {m_go && q_sacc && q_shit, m_go && q_pacc && q_phit};
+  assign dt_tsw = {q_suw, q_puw};
 
   always_ff @(posedge clk) begin
     if (rst || flush_e) m_valid <= 1'b0;
@@ -1209,14 +1249,16 @@ module tetrium_agu #(
   always_ff @(posedge clk) begin
     if (!hold_m) begin
       mp      <= bp;
-      q_pl    <= n_pl;
-      q_sl    <= n_sl;
+      q_pf    <= n_pf;
+      q_sf    <= n_sf;
+      q_pn    <= bp.pal;
+      q_sn    <= bp.snb1;
       m_tbad  <= n_tbad;
       m_lin   <= ac_lin;
       m_lint  <= ac_lin[31:12];
       m_lin4  <= ac_lin4[31:2];
-      m_tset0 <= ac_lin[TLB] ? ac_lin4[TWB-1:TLB+1] : ac_lin[TWB-1:TLB+1];
-      m_tset1 <= ac_lin[TLB] ? ac_lin[TWB-1:TLB+1] : ac_lin4[TWB-1:TLB+1];
+      m_tset0 <= ac_lin[TWB-1:TLB];      // (M4: one tag bank, M checks the line of lin: two copies of its set)
+      m_tset1 <= ac_lin[TWB-1:TLB];
       m_slin  <= slin;
       m_slint <= slin[31:12];
       m_slin4 <= slin4[31:2];
@@ -1229,10 +1271,8 @@ module tetrium_agu #(
       q_phb   <= !pm1;
       q_sha   <= !sm0;
       q_shb   <= !sm1;
-      q_pway  <= upl_n[43:42];
-      q_sway  <= usl_n[43:42];
-      q_puw   <= upl_n[48:44];
-      q_suw   <= usl_n[48:44];
+      q_puw   <= upl_n[46:42];
+      q_suw   <= usl_n[46:42];
       q_rpa   <= pg && pgacc && pm0;
       q_rpb   <= pm1;
       q_rsa   <= pg && sgacc && sm0;
@@ -1244,9 +1284,9 @@ module tetrium_agu #(
       m_sok   <= !pg || sok_n;
       m_ucpl  <= e_cpl;
     end else if (m_valid && q_rpp && dl_gnt) begin
-      // replay of the primary access: the TLB result (a miss leaves it to E)
+      // replay of the primary access: the L2 TLB's result (a miss leaves it to E)
       q_rpa <= 1'b0;
-      q_pha <= 1'b0; q_phb <= 1'b0;         // (the lookup touched the LRU bits)
+      q_pha <= 1'b0; q_phb <= 1'b0;         // (no D-TLB hit: the load touches its LRU bits)
       m_pok <= 1'b0;
       if (dl_hit) begin
         m_pppn <= dl_e[24:5];
@@ -1254,7 +1294,7 @@ module tetrium_agu #(
         m_ppcd <= dl_e[PE_PCD];
         m_ucpl <= e_cpl;
         // (an untranslated secondary on the same page needs no second lookup)
-        if (q_rps && dl_a == m_slin[31:12]) begin
+        if (q_rps && q_same) begin
           q_rsa <= 1'b0; q_sha <= 1'b0; q_shb <= 1'b0;
           m_sppn <= dl_e[24:5];
           m_sok  <= dl_okw;
@@ -1287,10 +1327,9 @@ module tetrium_agu #(
   assign m_cxw = mp.cxw;     assign m_cxv = mp.cxv;       assign m_tgt = mp.tgt;     assign m_teq = mp.teq;
   assign m_brlin = mp.brlin;   assign m_cxnz = mp.cxnz;
   assign m_ataken = mp.ataken; assign m_aex = mp.aex;     assign m_dmask = mp.dmask;
-  assign m_ldm = mp.ldm;     assign m_ld32 = mp.ld32;     assign m_ldt0 = mp.ldt0;
+  assign m_ldm = mp.ldm;     assign m_ld32 = mp.ld32;     assign m_ldt0 = mp.ldt0;     assign m_ld8 = mp.ld8;
   assign q_ud = mp.ud;       assign q_pchk = mp.pchk;     assign q_pss = mp.pss;
   assign q_schk = mp.schk;     assign q_sss = mp.sss;
-  assign q_soff = mp.soff;
 
   // ---------------------------------------------------------------- A-copy update
   // A-origin writes are younger than the E write / A-executed result in gb (an
@@ -1355,13 +1394,30 @@ module tetrium_agu #(
     end
     cs_lim1_n = (esw_en && (esw_r == 3'd1)) ? {1'b0, sl_n[1]} + 33'd1 : cs_lim1;
   end
+  function automatic logic cfrm(input logic [31:0] ip);     // ip_next beyond 1_0000 (limit FFFF)
+    return (ip[31:17] != 15'h0) || (ip[16] && (ip[15:0] != 16'h0));
+  endfunction
+  wire        esw_rm = esw_en && (esw_r == 3'd1) && (esw_k != 2'd0);
+  always_ff @(posedge clk)
+    if (!hold_m)     q_cf <= !bp.inj && (esw_rm ? cfrm(bp.ip_next) : ({1'b0, bp.ip_next} > cs_lim1));
+    else if (esw_rm) q_cf <= !mp.inj && cfrm(mp.ip_next);
+`ifdef SIM
+  logic [2:0] cs_pmw;      // a protected-mode CS load was written in the last cycles
+  always_ff @(posedge clk) begin
+    cs_pmw <= {cs_pmw[1:0], esw_en && (esw_r == 3'd1) && (esw_k == 2'd0)};
+    if (!rst && m_valid && cflt != (!m_inj && ({1'b0, m_ip_next} > cs_lim1))) begin
+      if (|cs_pmw) $display("agu: A2 CS limit check differs from the M compare after a protected-mode CS load (ip_next %08x)", m_ip_next);
+      else $fatal(1, "agu: A2 CS limit check differs from the M compare (ip_next %08x)", m_ip_next);
+    end
+  end
+`endif
   // SS descriptor cache at the start of the instruction in E (next state: includes the
   // write of the previous instruction still in flight)
   // A2's segment bases, registered: selected from the next state of the segment bases (sb_n: the
   // write in flight) and of A2's selects (A1's when A2 moves on), so they equal the select from the
   // registers in every cycle; the table bases are E's registers, written by serializing
-  // instructions (the uops behind are flushed) or by an LDTR load (interlocked, plus e_ldtw_q).
-  // (b_ssel / b_dti -> base select -> micro-TLB sums -> q_* was a worst path)
+  // instructions (the uops behind are flushed) or by an LDTR load (interlocked, plus e_ldtw_q / e_ldtw_q2).
+  // (b_ssel / b_dti -> base select -> D-TLB sums -> q_* was a worst path)
   // (both selects formed from registers, hold_a2 picks last: an A1 uop that does not move on
   //  (not valid, killed, stalled) leaves A2 empty, so the new select ignores those; with the
   //  hold / flush in the select the paths had -5.0 .. -5.3 ns slack)
@@ -1369,7 +1425,7 @@ module tetrium_agu #(
   wire [9:0]  ssel_a  = {ssel[8:7], ssel[6] && dsc_ti, ssel[6] && !dsc_ti, ssel[5:0]};
   wire [31:0] csb_na  = (a_csv && !setcs_x) ? a_csb : sb_n[1];     // A1's uop into A2
   wire [31:0] csb_nb  = (a_csv && !b_setcs) ? a_csb : sb_n[1];     // A2's uop held
-  logic [31:0] sbn_a, sbn_b;
+  (* keep *) logic [31:0] sbn_a, sbn_b;   // (kept: hold_a2 the last select of b_sbase, as b_ssb's below)
   always_comb begin
     sbn_a = ({32{ssel_a[6]}} & e_gdtb) | ({32{ssel_a[7]}} & e_ldtb) | ({32{ssel_a[8]}} & e_idtb) | ({32{ssel_a[9]}} & e_trb);
     sbn_b = ({32{b_ssel[6]}} & e_gdtb) | ({32{b_ssel[7]}} & e_ldtb) | ({32{b_ssel[8]}} & e_idtb) | ({32{b_ssel[9]}} & e_trb);
@@ -1378,12 +1434,15 @@ module tetrium_agu #(
       sbn_b = sbn_b | ({32{b_ssel[i]}} & ((i == 1) ? csb_nb : sb_n[i]));
     end
   end
-  wire [31:0] ssb_na = s_dsca ? (dsc_ti ? e_ldtb : e_gdtb) : s_push ? sb_n[2] : sb_n[0];
-  wire [31:0] ssb_nb = b_sdsc ? (b_dti ? e_ldtb : e_gdtb) : b_spush ? sb_n[2] : sb_n[0];
+  // (keep: both alternatives as nodes, hold_a2 the last select; Quartus folded it into the select terms, 2-3 LUTs
+  //  after hold_a2: the agu end of the hold chain in the MiSTer 90 MHz fits)
+  (* keep *) wire [31:0] ssb_na = s_dsca ? (dsc_ti ? e_ldtb : e_gdtb) : s_push ? sb_n[2] : sb_n[0];
+  (* keep *) wire [31:0] ssb_nb = b_sdsc ? (b_dti ? e_ldtb : e_gdtb) : b_spush ? sb_n[2] : sb_n[0];
   always_ff @(posedge clk) begin
     b_sbase  <= hold_a2 ? sbn_b : sbn_a;
     b_ssb    <= hold_a2 ? ssb_nb : ssb_na;
-    e_ldtw_q <= e_ldtw && !rst;
+    e_ldtw_q  <= e_ldtw && !rst;
+    e_ldtw_q2 <= e_ldtw_q && !rst;
   end
 `ifdef SIM
   logic [31:0] sbase_r;

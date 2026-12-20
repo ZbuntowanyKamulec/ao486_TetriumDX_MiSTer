@@ -247,6 +247,7 @@ class FPU:
         self.lzc = True
         self.lzok = True                # (lz_ok: the registered leading-zero count of R.m is valid)
         self.rcyc = -9                  # (the last cycle of the last operation that wrote R)
+        self.xcyc = self.ycyc = -9      # (... X / Y: the exponent conditions are registered)
         self.dirty = -9                 # (cycle of the last register stack / TOP change)
         self.lt = self.gt = self.borrow = False
         self.S, self.snb = None, 0
@@ -280,8 +281,13 @@ class FPU:
                     assert cyc >= self.fmt_cyc + (3 if opx in ('DENR', 'OVFR') else 2), '%s too soon after FMT' % opx
                 # (lz_ok off in the two cycles after an executed LD2: the shifter set to its ALIGN)
                 self.lzc = self.lzok and self.cyc not in (self.ld2_cyc + 1, self.ld2_cyc + 2)
+                x0, y0, xe0, ye0 = self.X, self.Y, self.X.e, self.Y.e
                 n = self.exec(w)
                 cyc += n
+                if self.X is not x0 or self.X.e != xe0:
+                    self.xcyc = cyc
+                if self.Y is not y0 or self.Y.e != ye0:
+                    self.ycyc = cyc
                 self.lzok = not (opx in RW_OPS or (opx == 'NORM' and w['a'] == 2) or (n and opx in MS_OPS) or
                                  (opx == 'LD' and w['imm'] & F.LDXR))
                 # (zadd: the word before was an ADD (not HADD) with an exact zero sum: RND gives it the
@@ -365,7 +371,10 @@ class FPU:
         if nm == 'SQX':
             return self.sf or X.c != NORM or bool(X.s)
         d = X.e - Y.e
+        if nm in ('DLT', 'DM1', 'DBIG', 'IBIG', 'XGE1', 'XGEH', 'XOOR', 'XTNY', 'XLTQ', 'XLTE'):
+            assert self.cyc >= self.xcyc + 2, '%s: registered, two words after X is written' % nm
         if nm in ('DLT', 'DM1', 'DBIG'):
+            assert self.cyc >= self.ycyc + 2, '%s: registered, two words after Y is written' % nm
             return {'DLT': d < -1, 'DM1': d == -1, 'DBIG': d >= 64}[nm]
         if nm == 'QODD':
             return bool(self.qh & 1)

@@ -113,27 +113,38 @@ module tetrium_wb #(
   wire [1:0] npush = (acc && !nowr) ? need : 2'd0;
 
   // entry 0 (merged into the tail, or new at wp) and entry 1 (second word, at wp+1)
-  wire [AW-1:0] s0 = merge ? tail : wp;
   wire [AW-1:0] s1 = wp + 1'b1;
   wire [3:0]  n0_be = merge ? (t_be | w_be0) : e0_be;
   logic [31:0] n0_d;
   always_comb
     for (int b = 0; b < 4; b++) n0_d[b*8 +: 8] = (w_be0[b] || !merge) ? w_d[b*8 +: 8] : t_d[b*8 +: 8];
-  wire [EW-1:0] n0 = {e0_a, n0_be, n0_d};
-  wire [EW-1:0] n1 = {w_a1, w_be1, w_d};
 
-  logic [EW-1:0] bk_rd [2];
+  // Bank wp[0] ("own") takes a new entry 0 at wp; the other bank takes entry 1 (wp + 1) or a merge into
+  // the tail (wp - 1).  Each bank is two RAMs: the address (not rewritten by a merge: same word, so it
+  // does not depend on merge) and {byte enables, data} (data n0_d in both banks: a merge writes one
+  // entry, and without a merge n0_d = w_d)
+  localparam int DW2 = 4 + 32;
+  logic [29:0]    bk_ra [2];
+  logic [DW2-1:0] bk_rd [2];
   generate
   for (k = 0; k < 2; k = k + 1) begin : g_bank
-    wire sel0 = (s0[0] == 1'(k));
-    wire we   = acc && !nowr && (sel0 || two_e);
-    tetrium_lutram #(.AW(AW-1), .DW(EW), .NR(1)) u_q (
-        .clk(clk), .clr(rst), .we(we),
-        .waddr(sel0 ? s0[AW-1:1] : s1[AW-1:1]), .wdata(sel0 ? n0 : n1),
+    wire own  = (wp[0] == 1'(k));
+    wire we_n = acc && !nowr && !merge && (own || two_e);    // a new entry
+    wire we_m = acc && merge && !own;                        // a merge into the tail (merge implies !nowr)
+    wire [AW-2:0] row_a = own ? wp[AW-1:1] : s1[AW-1:1];
+    wire [AW-2:0] row_d = own ? wp[AW-1:1] : merge ? tail[AW-1:1] : s1[AW-1:1];
+    wire [3:0]    be_k  = own ? e0_be : merge ? (t_be | w_be0) : w_be1;
+    tetrium_lutram #(.AW(AW-1), .DW(30), .NR(1)) u_qa (
+        .clk(clk), .clr(rst), .we(we_n),
+        .waddr(row_a), .wdata(own ? e0_a : w_a1),
+        .raddr(rp[AW-1:1]), .rdata(bk_ra[k]));
+    tetrium_lutram #(.AW(AW-1), .DW(DW2), .NR(1)) u_qd (
+        .clk(clk), .clr(rst), .we(we_n || we_m),
+        .waddr(row_d), .wdata({be_k, n0_d}),
         .raddr(rp[AW-1:1]), .rdata(bk_rd[k]));
   end
   endgenerate
-  wire [EW-1:0] head = bk_rd[rp[0]];
+  wire [EW-1:0] head = {bk_ra[rp[0]], bk_rd[rp[0]]};
 
   assign sb_qempty = (cnt == 0);
   assign sb_v   = (cnt != 0);
@@ -154,7 +165,7 @@ module tetrium_wb #(
     if (acc && !nowr) begin
       t_a  <= two_e ? w_a1 : e0_a;
       t_be <= two_e ? w_be1 : n0_be;
-      t_d  <= two_e ? w_d : n0_d;
+      t_d  <= n0_d;                     // (two_e: no merge, n0_d = w_d)
       t_nm <= (two_e || hi_o) ? !mrg1 : !mrg0;
     end
   end

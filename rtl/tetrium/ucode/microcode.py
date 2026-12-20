@@ -267,7 +267,7 @@ define(0xCF, [U(a='POP', mrd=1, e='PASSB', sb='MEM', d1='T0', sz='Z', chk='V86IO
               U(a='POP', mrd=1, e='IRET', sb='MEM', sz='Z')])
 define(0xD4, [U(e='AAM', sa='ACC', sz='W16')])
 define(0xD5, [U(e='AAD', sa='ACC', sz='W16')])
-define(0xD6, [U(e='SALC', sz='B')])
+define(0xD6, [U(e='SALC', sa='ACC', sb='ACC', sz='B')])
 define(0xD7, [U(a='EA', mrd=1, e='PASSB', sb='MEM', d1='ACC', sz='B')])
 # ESC without a coprocessor: the modrm is decoded, nothing else happens (#NM if CR0.EM / TS);
 # with one (HAS_FPU) the decoder sends ESC here only while CR0.EM or TS is set (#NM)

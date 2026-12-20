@@ -35,10 +35,9 @@ micro-op, and one completes per cycle. The main design decisions:
   write port in W (store buffer, store-to-load forwarding), so read-modify-write also takes
   one.
 - **TLB off the hit path.** The caches are virtually indexed and physically tagged (4 KB
-  ways). Micro-TLBs for fetch (16 entries) and data (32 entries, 16 sets × 2 ways, looked
-  up in A2 from base and offset without waiting for their sum) sit in front of an
-  i486-organized TLB (32 entries, 4-way), a 1024-entry 4-way L2 TLB and a hardware page
-  walker.
+  ways). An I-TLB (16 entries) and a D-TLB (32 entries, 16 sets × 2 ways, looked up in A2
+  from base and offset without waiting for their sum) sit in front of a 1024-entry 4-way
+  L2 TLB in block RAM and a hardware page walker.
 - **Line fills in the background.** A D-cache miss fetches the missing word first and the
   load takes its bytes as they arrive, so execution goes on while the rest of the line comes
   in. Stores to other lines go on during the fill; only a store to the line being filled
@@ -79,7 +78,7 @@ reports an i486DX: `CPUID` EDX bit 0 and signature 0480h. With `HAS_FPU = 0` (Te
   next waiting x87 instruction. With `CR0.NE` = 0 it drives the `ferr` output (`FERR#`, for a
   PC's IRQ 13 logic), and the next waiting x87 instruction waits, taking interrupts, until the
   handler clears the error or sets the `ignne` input (`IGNNE#`).
-- **Size.** About 3.7k of the CPU's 20.5k ALMs on Cyclone V, 16 M10K and 9 DSP blocks.
+- **Size.** About 3.8k of the CPU's 18.2k ALMs on Cyclone V, 16 M10K and 9 DSP blocks.
 
 ### Cycles per instruction
 
@@ -93,7 +92,8 @@ the first column point to the notes below.
 | ALU op `reg, mem` ¹ ² | 1 | 2 |
 | ALU op `mem, reg` (read-modify-write) ¹ ² ³ | 1 | 3 |
 | `PUSH reg` / `POP reg` ⁴ | 1 | 1 |
-| `MOVSX`, `MOVZX`, `SETcc`, `BT reg` ¹ | 1 | 3 |
+| `MOVSX`, `MOVZX`, `SETcc` ¹ | 1 | 3 |
+| `BT`, `BTS`, `BTR`, `BTC` `reg, reg` / `reg, imm` ¹ | 2 | 3 / 6 |
 | shift / rotate `reg, 1` | 1 | 3 |
 | `SHL`, `SHR`, `SAR` `r32, imm`; `SHLD r32, r32, imm` ¹ ⁸ | 1 | 2 |
 | other shifts / rotates, `reg, imm` / `reg, CL` | 2 | 2–3 (`RCL`, `RCR`: 8) |
@@ -154,7 +154,7 @@ same at every precision.
 | `FXCH` | 1 | 4 |
 | `FNSTSW AX` / `FLDCW m16` | 3 | 3 / 4 |
 | `FLD ST` + `FBSTP` / `FBLD` + `FSTP ST` | 20 / 48 | 176 / 73 |
-| `FNSAVE` + `FRSTOR` | 165 | 263 |
+| `FNSAVE` + `FRSTOR` | 173 | 263 |
 | `FSIN` / `FCOS` ⁹ | 56 / 57 (128 / 130) | 257–354 |
 | `FSINCOS` ⁹ | 77 (180) | 292–365 |
 | `FPTAN` ⁹ | 103 (221) | 200–273 |
@@ -173,8 +173,8 @@ same at every precision.
 
 | FPGA | Tool | fmax | Logic | RAM | DSP |
 |---|---|---|---|---|---|
-| Artix-7 (`xc7a100t-1`) | Vivado 2025.2, implementation | 83.8–86.9 MHz | 27.7–27.9k LUTs (1.4k as RAM), 11.7k FFs | 44 BRAM36 | 25 |
-| Cyclone V (`5CSEBA6U23I7`) | Quartus 17, fit (worst corner) | 79.1–84.8 MHz | 20.5–20.6k ALMs, 12.5k registers | 131 M10K, 31 kbit MLAB | 12 |
+| Artix-7 (`xc7a100t-1`) | Vivado 2025.2, implementation | 88.7–89.9 MHz | 24.6–25.2k LUTs (0.8k as RAM), 11.3–11.4k FFs | 48 BRAM36 | 25 |
+| Cyclone V (`5CSEBA6U23I7`) | Quartus 17, fit (worst corner) | 81.3–86.4 MHz | 18.2k ALMs, 11.6k registers | 131 M10K, 23 kbit MLAB | 12 |
 
 The CPU alone (I/O as virtual pins) in the default configuration (`rtl/tetrium_cfg.svh`:
 TetriumDX, the caches above, 64-bit bus), maximum-performance settings, three runs each
@@ -188,7 +188,7 @@ In simulation (32-bit flat protected mode, warm caches; gcc 13
 | Benchmark | Per MHz | CPI |
 |---|---|---|
 | Dhrystone 2.1 | 0.836 DMIPS/MHz | 1.17 |
-| CoreMark (2K performance run) | 2.325 CoreMark/MHz | 1.25 |
+| CoreMark (2K performance run) | 2.328 CoreMark/MHz | 1.25 |
 
 Dhrystone uses the source and settings of z486's Dhrystone comparison. `tests/perf.sh`
 reproduces both.
@@ -200,11 +200,11 @@ brackets.
 
 | Program | ao486 (90 MHz) | TetriumDX (75 MHz) | TetriumDX OC (90 MHz) | Perf gain (OC) |
 |---|---|---|---|---|
-| 3DBench 1.0c | 43.6 FPS | 110.2 FPS | 132.0 FPS | 2.5× (3.0×) |
-| PC Player Benchmark, 320×200 | 10.7 FPS | 22.2 FPS | 26.4 FPS | 2.1× (2.5×) |
-| Doom 1.9, `-timedemo demo3`, max settings | 20.92 FPS | 46.71 FPS | 55.45 FPS | 2.2× (2.7×) |
+| 3DBench 1.0c | 43.6 FPS | 110.7 FPS | 132.6 FPS | 2.5× (3.0×) |
+| PC Player Benchmark, 320×200 | 10.7 FPS | 22.6 FPS | 26.9 FPS | 2.1× (2.5×) |
+| Doom 1.9, `-timedemo demo3`, max settings | 20.92 FPS | 50.57 FPS | 60.14 FPS | 2.4× (2.9×) |
 | Duke Nukem 3D, 320×200, high | 16 FPS | 36 FPS | 45 FPS | 2.3× (2.8×) |
-| Quake 1.06, timedemo, 320×200 | - | 16.2 FPS | 19.4 FPS | – |
+| Quake 1.06, timedemo, 320×200 | - | 16.5 FPS | 19.7 FPS | – |
 | System Information (Norton Utilities), CPU speed index | 69.0 | 324.0 | 388.8 | 4.7× (5.6×) |
 | CPU-Z 1.04 Vintage Edition, Windows 98 SE: integer (Pentium 75: 98.0) | 35.4 | 110.3 | 133.7 | 3.1× (3.8×) |
 | CPU-Z 1.04 Vintage Edition, Windows 98 SE: FPU (Pentium 75: 425.0) | - | 325.1 | 391.3 | – |
@@ -273,6 +273,11 @@ Known differences from a 486:
   prefetch queue finds none.
 - **Undefined flags and results** may not match a 486's (a 16-bit `SHLD` / `SHRD` by 17–31
   gives the Pentium's result). The tests mask them.
+- **TLB organization.** 1,024 entries (256 sets × 4 ways) behind a 16-entry I-TLB and a
+  32-entry D-TLB, not 32 entries (8 sets × 4 ways). `TR6` / `TR7` read and write the large
+  one, with the i486's formats and pseudo-LRU order, but bits 19–12 of the linear address in
+  `TR6` select the set, not bits 14–12. Translations do not change the LRU bits, only page
+  walks and `TR6` operations do. `MOV TRn` waits up to 256 cycles after a `CR3` write.
 - **Cache test registers.** The line read, write and flush operations of `TR5` are not
   modelled; `TR3` reads return 0.
 - **x87 transcendentals** use their own algorithms, so their last bit can differ from a real

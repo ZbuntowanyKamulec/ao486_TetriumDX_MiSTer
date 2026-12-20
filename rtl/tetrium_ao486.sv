@@ -89,10 +89,22 @@ module tetrium_ao486 #(
   logic        snoop_v;
   logic [31:4] snoop_line;
   logic        rst_q, core_rst;
+  logic        cpu_ce;            // this clk_cpu cycle ends with a core clock edge (Clocks below)
+  typedef enum logic [2:0] {S_IDLE, S_RD, S_IO, S_INTA, S_DMAR, S_DMAG, S_DMAV, S_DMAW} st_t;
+  st_t         st;                // bridge state
   logic        ferr, ignne;       // x87 FERR# / IGNNE# (the board logic below)
 
   always_ff @(posedge clk_cpu) rst_q <= !rst_n;
-  always_ff @(posedge clk_cpu) core_rst <= rst_q || shutdown;
+  // shutdown: the core resets once its bus has been quiet for 7 core cycles (stores and fills
+  // under way complete), and stays in reset for at least two core cycles, until the bridge is idle
+  logic [2:0]  sd_q;
+  logic        rst_n2;            // one more core cycle of reset (the core needs two)
+  always_ff @(posedge clk_cpu) begin
+    if (rst_q) sd_q <= 3'd0;
+    else if (cpu_ce) sd_q <= !(shutdown && !wb_cyc && st == S_IDLE) ? 3'd0 : (sd_q == 3'd7) ? 3'd7 : sd_q + 3'd1;
+    if (rst_q || (shutdown && sd_q == 3'd7)) begin core_rst <= 1'b1; rst_n2 <= 1'b1; end
+    else if (cpu_ce && st == S_IDLE) begin core_rst <= rst_n2; rst_n2 <= 1'b0; end
+  end
 
   // ------------------------------------------------------------------ Clocks
   // Everything here runs on clk_cpu. ph is high in the clk_cpu cycle that ends with a clk edge:
@@ -110,17 +122,20 @@ module tetrium_ao486 #(
   wire        ph = (tg == tg_f);
   assign sys_ph = ph;
 
+  // cpu_ce is worked out two cycles ahead (ce_2 -> ce_1 -> cpu_ce, registers): the clock gate
+  // needs it early, see tetrium_clkgate. ph is the same two cycles later.
   wire  [1:0] clk_div_b = (clk_div == 2'd0) ? 2'd0 : clk_div - 2'd1;
-  logic [2:0] dv_cnt;
-  logic       dv_ce, clk_core;
+  logic [2:0] dv_cnt = 3'd0;
+  logic       ce_1 = 1'b1, ce_q = 1'b1, clk_core;
   wire  [2:0] dv_nx = (dv_cnt == 3'd0) ? 3'((4'd1 << clk_div_b) - 4'd1) : dv_cnt - 3'd1;
-  always_ff @(posedge clk_cpu)
-    if (ph) begin
-      dv_cnt <= dv_nx;
-      dv_ce  <= (dv_nx == 3'd0);
-    end
-  wire        cpu_ce = (clk_div == 2'd0) || (ph && dv_ce);
-  tetrium_clkgate u_cg (.clk(clk_cpu), .en(cpu_ce), .gclk(clk_core));
+  wire        ce_2  = (clk_div == 2'd0) || (ph && dv_cnt == 3'd0);
+  always_ff @(posedge clk_cpu) begin
+    if (ph) dv_cnt <= dv_nx;
+    ce_1 <= ce_2;
+    ce_q <= ce_1;
+  end
+  assign      cpu_ce = ce_q;
+  tetrium_clkgate u_cg (.clk(clk_cpu), .en_nx(ce_1), .gclk(clk_core));
 
   // RESET_CR0: caches on from reset. The ao486 BIOS (Bochs BIOS) never clears CR0.CD / NW
   // (ao486's own CPU ignores them); with the i486 reset value every miss would stay unfilled
@@ -134,13 +149,13 @@ module tetrium_ao486 #(
       .halted, .shutdown, .ferr, .ignne);
 
   // ------------------------------------------------------------------ bridge
-  typedef enum logic [2:0] {S_IDLE, S_RD, S_IO, S_INTA, S_DMAR, S_DMAG, S_DMAV, S_DMAW} st_t;
-  st_t         st;
   logic [4:0]  r_n;          // beats of the current read burst
   logic [4:0]  r_acc;        // core requests taken for it
   logic [4:0]  r_got;        // data beats returned
   logic        io_go, io_we_q;
-  logic [2:0]  io_lane;
+  logic [1:0]  io_lane;      // (byte lane in the dword: an I/O beat never crosses one)
+  logic [15:0] io_addr;
+  logic [2:0]  io_len;
   logic [1:0]  dma_cool;     // the DMA controller's request drops two clk cycles after the grant
   logic [15:0] dma_rdq;      // DMA read data, held for the system side
 
@@ -213,11 +228,13 @@ module tetrium_ao486 #(
       S_IDLE: aq_push = take && (wb_tga == 2'd0) && wb_we;   // writes: acked when taken
       S_RD:   aq_push = avm_readdatavalid;
       S_IO: begin
+        // (the bytes rotated to their lanes in both dwords: the core reads the dword of the port's
+        //  address, from the port's lane up; an I/O beat never crosses a dword, tetrium_biu)
         aq_push = ph && (io_we_q ? io_write_done : io_read_done);
-        aq_in   = 64'({32'h0, io_read_data} << {io_lane, 3'b000});
+        aq_in   = {2{32'({io_read_data, io_read_data} >> {~io_lane + 2'd1, 3'b000})}};
       end
       S_INTA: begin
-        aq_push = 1'b1;
+        aq_push = !ph;
         aq_in   = {56'h0, interrupt_vector};
       end
       default: ;
@@ -266,6 +283,10 @@ module tetrium_ao486 #(
 
   assign io_read_do  = io_go && !io_we_q;
   assign io_write_do = io_go && io_we_q;
+  assign io_read_address  = io_addr;
+  assign io_write_address = io_addr;
+  assign io_read_length   = io_len;
+  assign io_write_length  = io_len;
 
   always_ff @(posedge clk_cpu) begin
     if (ph) io_go          <= 1'b0;    // (strobes to the system: seen at one clk edge)
@@ -283,12 +304,11 @@ module tetrium_ao486 #(
             case (wb_tga)
               2'd0: if (!wb_we) begin st <= S_RD; r_n <= fill ? 5'(FB) : 5'd1; r_acc <= 5'd1; r_got <= 5'd0; end
               2'd1: begin
-                st <= S_IO; io_go <= 1'b1; io_we_q <= wb_we; io_lane <= sel_lo;
-                io_read_address  <= {wb_adr[15:3], sel_lo};
-                io_write_address <= {wb_adr[15:3], sel_lo};
-                io_read_length   <= sel_n[2:0];
-                io_write_length  <= sel_n[2:0];
-                io_write_data    <= 32'(wb_dato >> {sel_lo, 3'b000});
+                st <= S_IO; io_go <= 1'b1; io_we_q <= wb_we; io_lane <= sel_lo[1:0];
+                io_addr <= {wb_adr[15:3], sel_lo};
+                io_len  <= sel_n[2:0];
+                // (the core's write word is in both dwords, rotated to its lanes (tetrium_biu): rotated back)
+                io_write_data <= 32'({wb_dato[31:0], wb_dato[31:0]} >> {sel_lo[1:0], 3'b000});
               end
               default: begin
                 st <= S_INTA;
@@ -300,11 +320,11 @@ module tetrium_ao486 #(
           // (a slowed core can still be issuing the fill's requests after the last beat)
           r_acc <= r_acc + 5'(take);
           r_got <= r_got + 5'(avm_readdatavalid);
-          if (r_got + 5'(avm_readdatavalid) == r_n && r_acc + 5'(take) == r_n) st <= S_IDLE;
+          if (r_got + 5'(avm_readdatavalid) == r_n && (r_acc + 5'(take) == r_n || core_rst)) st <= S_IDLE;
         end
         S_IO:
           if (ph && (io_we_q ? io_write_done : io_read_done)) st <= S_IDLE;
-        S_INTA: begin
+        S_INTA: if (!ph) begin
           interrupt_done <= 1'b1;
           st <= S_IDLE;
         end
@@ -332,6 +352,10 @@ module tetrium_ao486 #(
   end
 
 `ifdef SIM
+  // (the I/O lane rotations above: the core's I/O beats stay in one dword and carry the write word in both)
+  always_ff @(posedge clk_cpu)
+    if (!core_rst && take && wb_tga == 2'd1 && (4'(sel_lo[1:0]) + sel_n > 4'd4 || (wb_we && wb_dato[63:32] != wb_dato[31:0])))
+      $fatal(1, "tetrium_ao486: I/O beat across a dword or with different dwords (sel %h dato %h)", wb_sel, wb_dato);
   always_ff @(posedge clk_cpu)
     if (!core_rst && aq_push && !aq_pop && aq_n == (QA+1)'(FB))
       $fatal(1, "tetrium_ao486: ack FIFO overflow (st %0d pend %0d tga %0d we %0d sel %h r_n %0d r_acc %0d r_got %0d)",
@@ -339,20 +363,25 @@ module tetrium_ao486 #(
 `endif
 endmodule
 
-// Gated clock for the core: gclk passes the clk cycles for which en was high at the preceding
-// rising edge (en is sampled on the falling edge, so gclk is glitch-free). Quartus: a Cyclone V
-// clock control block on a global network; timing is analysed as clk, nothing to constrain.
+// Gated clock for the core: gclk passes the rising edge that ends a clk cycle for which en_nx was
+// high in the cycle before. The gate samples its enable at the falling edge, in the clock control
+// block: ahead of the global clock network (about 3 ns before the registers get the same edge) and
+// far from the logic, and TimeQuest has no enable pin for the block, so that path is never
+// checked. en_f (falling edge) gives it a whole clk cycle instead of less than half; the path to
+// en_f is an ordinary, checked one.
 module tetrium_clkgate (
     input  logic clk,
-    input  logic en,
+    input  logic en_nx,
     output logic gclk
 );
+  logic en_f = 1'b1;
+  always_ff @(negedge clk) en_f <= en_nx;
 `ifdef ALTERA
   cyclonev_clkena #(.clock_type("Global Clock"), .ena_register_mode("falling edge"),
-      .disable_mode("low")) u_ena (.inclk(clk), .ena(en), .enaout(), .outclk(gclk));
+      .disable_mode("low")) u_ena (.inclk(clk), .ena(en_f), .enaout(), .outclk(gclk));
 `else
-  logic en_l;
-  always_ff @(negedge clk) en_l <= en;
+  logic en_l = 1'b1;
+  always_ff @(negedge clk) en_l <= en_f;
   assign gclk = clk & en_l;
 `endif
 endmodule

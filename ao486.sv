@@ -255,35 +255,14 @@ pll pll
 	.refclk(CLK_50M),
 	.rst(0),
 	.outclk_0(clk_sys),
-	.outclk_1(clk_uart1),
+	.outclk_1(),
 	.outclk_2(clk_mpu),
 	.outclk_3(clk_cpu), // 75 MHz CPU clock = 2 x clk_sys (37.5 MHz), same VCO, edges aligned
 	.outclk_4(clk_vga),
 	.outclk_5(clk_uart2),
 	.locked(pll_locked),
-	.reconfig_to_pll(reconfig_to_pll),
-	.reconfig_from_pll(reconfig_from_pll)
-);
-
-wire [63:0] reconfig_to_pll;
-wire [63:0] reconfig_from_pll;
-wire        cfg_waitrequest;
-reg         cfg_write;
-reg   [5:0] cfg_address;
-reg  [31:0] cfg_data;
-
-pll_cfg pll_cfg
-(
-	.mgmt_clk(CLK_50M),
-	.mgmt_reset(0),
-	.mgmt_waitrequest(cfg_waitrequest),
-	.mgmt_read(0),
-	.mgmt_readdata(),
-	.mgmt_write(cfg_write),
-	.mgmt_address(cfg_address),
-	.mgmt_writedata(cfg_data),
-	.reconfig_to_pll(reconfig_to_pll),
-	.reconfig_from_pll(reconfig_from_pll)
+	.reconfig_to_pll(64'd0),   // fixed PLL (pll_subtype General): no reconfiguration
+	.reconfig_from_pll()
 );
 
 reg [2:0] clk_req;
@@ -297,77 +276,19 @@ always @(posedge clk_sys) begin
 	l2 <= syscfg[7] & syscfg[5];
 end
 
-reg [2:0] speed;
-always @(posedge CLK_50M) begin
-	reg [2:0] sp1, sp2;
-
-	sp1 <= 3'd0;   // clk_sys fixed: the CPU clock is divided in system (cpu_div)
-	sp2 <= sp1;
-
-	if(sp2 == sp1) speed <= sp2;
-end
-
-reg uspeed_sys;
-always @(posedge clk_sys) uspeed_sys <= (uart1_speed <= 115200);
-
+// UART1 clock: 1.844 MHz (= UART2's) up to 115200 baud, 50 MHz for Turbo 115200 (3.125 Mbaud)
 reg uspeed;
-always @(posedge CLK_50M) begin
-	reg sp1, sp2;
+always @(posedge clk_sys) uspeed <= (uart1_speed > 115200);
 
-	sp1 <= uspeed_sys;
-	sp2 <= sp1;
+clk_switch uart1_clk_sw
+(
+	.clk0(clk_uart2),
+	.clk1(CLK_50M),
+	.sel(uspeed),
+	.clk_out(clk_uart1)
+);
 
-	if(sp2 == sp1) uspeed <= sp2;
-end
-
-(* romstyle = "logic" *) wire [27:0] clk_rate[8]  = '{37500000, 37500000, 37500000, 37500000, 37500000, 37500000, 37500000, 37500000};
-(* romstyle = "logic" *) wire [17:0] speed_div[8] = '{'h00C0C, 'h00C0C, 'h00C0C, 'h00C0C, 'h00C0C, 'h00C0C, 'h00C0C, 'h00C0C};
-
-always @(posedge CLK_50M) begin
-	reg [2:0] old_speed = 0;
-	reg [2:0] state = 0;
-	reg       old_uspeed = 0;
-	reg       old_rst = 0;
-
-	if(!cfg_waitrequest) begin
-
-		cfg_write <= 0;
-
-		if(pll_locked) begin
-			if(state) state<=state+1'd1;
-			case(state)
-				0: begin
-						old_rst <= reset;
-						old_speed <= speed;
-						old_uspeed <= uspeed;
-						if((old_speed != speed) || (old_uspeed != uspeed) || (old_rst & ~reset)) state <= 1;
-					end
-				1: begin
-						cfg_address <= 0;
-						cfg_data <= 0;
-						cfg_write <= 1;
-					end
-				3: begin
-						cfg_address <= 5;
-						cfg_data <= speed_div[speed];
-						cfg_write <= 1;
-					end
-				5: begin
-						cfg_address <= 5;
-						cfg_data <= uspeed ? 32'h4F4F4 : 32'h40909;
-						cfg_write <= 1;
-					end
-				7: begin
-						cfg_address <= 2;
-						cfg_data <= 0;
-						cfg_write <= 1;
-					end
-			endcase
-		end
-	end
-end
-
-always @(posedge clk_sys) cur_rate <= clk_rate[0];
+always @(posedge clk_sys) cur_rate <= 37500000;   // clk_sys, Hz
 
 // CPU clock = clk_cpu / 2^cpu_div (clk_req: ao486's speed index, see above)
 always @(posedge clk_sys) cpu_div <= 2'd0 - clk_req[1:0];
